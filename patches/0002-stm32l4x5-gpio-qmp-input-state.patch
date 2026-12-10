@@ -1,0 +1,48 @@
+diff --git a/hw/gpio/stm32l4x5_gpio.c b/hw/gpio/stm32l4x5_gpio.c
+index ff6c101..53017d1 100644
+--- a/hw/gpio/stm32l4x5_gpio.c
++++ b/hw/gpio/stm32l4x5_gpio.c
+@@ -273,6 +273,32 @@ static void disconnected_pins_get(Object *obj, Visitor *v,
+     visit_type_uint16(v, name, (uint16_t *)opaque, errp);
+ }
+ 
++static void input_state_set(Object *obj, Visitor *v,
++    const char *name, void *opaque, Error **errp)
++{
++    Stm32l4x5GpioState *s = STM32L4X5_GPIO(obj);
++    uint16_t value;
++
++    if (!visit_type_uint16(v, name, &value, errp)) {
++        return;
++    }
++
++    /* QMP-accessible external pin levels for firmware integration tests. */
++    s->pins_connected_high = value;
++    s->disconnected_pins = 0;
++    s->onewire_pins_connected = 0;
++    s->onewire_pins_low = 0;
++    update_gpio_idr(s);
++}
++
++static void input_state_get(Object *obj, Visitor *v,
++    const char *name, void *opaque, Error **errp)
++{
++    Stm32l4x5GpioState *s = STM32L4X5_GPIO(obj);
++
++    visit_type_uint16(v, name, &s->pins_connected_high, errp);
++}
++
+ static void clock_freq_get(Object *obj, Visitor *v,
+     const char *name, void *opaque, Error **errp)
+ {
+@@ -447,6 +473,10 @@ static void stm32l4x5_gpio_init(Object *obj)
+     object_property_add(obj, "disconnected-pins", "uint16",
+                         disconnected_pins_get, disconnected_pins_set,
+                         NULL, &s->disconnected_pins);
++    object_property_add(obj, "input-state", "uint16",
++                        input_state_get, input_state_set, NULL, NULL);
++    object_property_add_uint32_ptr(obj, "input-register", &s->idr,
++                                   OBJ_PROP_FLAG_READ);
+     object_property_add_uint32_ptr(obj, "mode-state", &s->moder,
+                                    OBJ_PROP_FLAG_READ);
+     object_property_add_uint32_ptr(obj, "output-state", &s->odr,

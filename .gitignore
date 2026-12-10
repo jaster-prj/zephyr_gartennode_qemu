@@ -1,0 +1,5 @@
+/build/
+/qemu-src/
+/qemu-build/
+__pycache__/
+*.py[cod]

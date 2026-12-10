@@ -1,0 +1,2456 @@
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6f5b2ad..5e0e17b 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -404,9 +404,18 @@ config B_L475E_IOT01A
+     select STM32L4X5_SOC
+     imply DM163
+ 
++config GARTENNODE
++    bool
++    default y
++    depends on TCG && ARM
++    select STM32L4X5_SOC
++
+ config STM32L4X5_SOC
+     bool
+     select ARM_V7M
++    select STM32_BXCAN
++    select STM32F2XX_SPI
++    select SSI_M25P80
+     select OR_IRQ
+     select STM32L4X5_EXTI
+     select STM32L4X5_SYSCFG
+diff --git a/hw/arm/gartennode.c b/hw/arm/gartennode.c
+new file mode 100644
+index 0000000..f3d378f
+--- /dev/null
++++ b/hw/arm/gartennode.c
+@@ -0,0 +1,115 @@
++/*
++ * GartenNode machine with STM32L431KC.
++ *
++ * Copyright (C) 2026 Jaster-PRJ
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/arm/boot.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/arm/stm32l4x5_soc.h"
++#include "hw/core/boards.h"
++#include "hw/core/qdev-properties.h"
++#include "system/blockdev.h"
++#include "net/can_emu.h"
++#include "qapi/visitor.h"
++
++#define TYPE_GARTENNODE MACHINE_TYPE_NAME("gartennode")
++OBJECT_DECLARE_SIMPLE_TYPE(GartenNodeState, GARTENNODE)
++
++struct GartenNodeState {
++    MachineState parent_obj;
++    CanBusState *canbus;
++    uint32_t boot_vector_offset;
++};
++
++static void gartennode_get_boot_vector_offset(Object *obj, Visitor *v,
++                                               const char *name, void *opaque,
++                                               Error **errp)
++{
++    GartenNodeState *s = GARTENNODE(obj);
++    uint32_t value = s->boot_vector_offset;
++
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void gartennode_set_boot_vector_offset(Object *obj, Visitor *v,
++                                               const char *name, void *opaque,
++                                               Error **errp)
++{
++    GartenNodeState *s = GARTENNODE(obj);
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    s->boot_vector_offset = value;
++}
++
++static void gartennode_init(MachineState *machine)
++{
++    GartenNodeState *s = GARTENNODE(machine);
++    DeviceState *soc = qdev_new(TYPE_STM32L431_SOC);
++    const Stm32l4x5SocClass *sc = STM32L4X5_SOC_GET_CLASS(soc);
++
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
++    if (s->canbus) {
++        object_property_set_link(OBJECT(soc), "canbus", OBJECT(s->canbus),
++                                 &error_fatal);
++    }
++    {
++        DriveInfo *drive = drive_get_by_index(IF_PFLASH, 0);
++
++        if (drive) {
++            STM32L4X5_SOC(soc)->spi_flash_backend =
++                blk_by_legacy_dinfo(drive);
++        }
++    }
++    qdev_prop_set_uint32(soc, "flash-boot-offset", s->boot_vector_offset);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(soc), &error_fatal);
++    qdev_prop_set_uint32(DEVICE(STM32L4X5_SOC(soc)->armv7m.cpu),
++                         "init-nsvtor", 0x08000000 + s->boot_vector_offset);
++
++    armv7m_load_kernel(STM32L4X5_SOC(soc)->armv7m.cpu,
++                       machine->kernel_filename, 0, sc->flash_size);
++}
++
++static void gartennode_machine_class_init(ObjectClass *oc,
++                                           const void *data G_GNUC_UNUSED)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    static const char * const valid_cpu_types[] = {
++        ARM_CPU_TYPE_NAME("cortex-m4"),
++        NULL
++    };
++
++    object_class_property_add_link(oc, "canbus", TYPE_CAN_BUS,
++                                   offsetof(GartenNodeState, canbus),
++                                   object_property_allow_set_link,
++                                   OBJ_PROP_LINK_STRONG);
++    object_class_property_add(oc, "boot-vector-offset", "uint32",
++                              gartennode_get_boot_vector_offset,
++                              gartennode_set_boot_vector_offset,
++                              NULL, NULL);
++    mc->desc = "GartenNode STM32L431KC";
++    mc->init = gartennode_init;
++    mc->valid_cpu_types = valid_cpu_types;
++    mc->default_ram_size = 0;
++}
++
++static const TypeInfo gartennode_type = {
++    .name = TYPE_GARTENNODE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(GartenNodeState),
++    .class_init = gartennode_machine_class_init,
++    .interfaces = arm_machine_interfaces,
++};
++
++static void gartennode_register_types(void)
++{
++    type_register_static(&gartennode_type);
++}
++
++type_init(gartennode_register_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 4233a80..09ce3c1 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -37,6 +37,7 @@ arm_common_ss.add(when: 'CONFIG_STM32F205_SOC', if_true: files('stm32f205_soc.c'
+ arm_common_ss.add(when: 'CONFIG_STM32F405_SOC', if_true: files('stm32f405_soc.c'))
+ arm_common_ss.add(when: 'CONFIG_B_L475E_IOT01A', if_true: files('b-l475e-iot01a.c'))
+ arm_common_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4x5_soc.c'))
++arm_common_ss.add(when: 'CONFIG_GARTENNODE', if_true: files('gartennode.c', 'stm32l4_adc.c', 'stm32l4_w1.c', 'stm32l4_hcsr04.c'))
+ arm_common_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('xlnx-zynqmp.c', 'xlnx-zcu102.c'))
+ arm_common_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal.c', 'xlnx-versal-virt.c'))
+ arm_common_ss.add(when: 'CONFIG_FSL_IMX25', if_true: files('fsl-imx25.c', 'imx25_pdk.c'))
+diff --git a/hw/arm/stm32l4_adc.c b/hw/arm/stm32l4_adc.c
+new file mode 100644
+index 0000000..e897874
+--- /dev/null
++++ b/hw/arm/stm32l4_adc.c
+@@ -0,0 +1,223 @@
++/*
++ * Minimal STM32L4 ADC1 model. Supports software-triggered, single-channel
++ * conversions used by the GartenNode Zephyr ADC driver.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/arm/stm32l4_adc.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "migration/vmstate.h"
++
++#define ADC_ISR    0x00
++#define ADC_IER    0x04
++#define ADC_CR     0x08
++#define ADC_CFGR   0x0c
++#define ADC_SMPR1  0x14
++#define ADC_SMPR2  0x18
++#define ADC_SQR1   0x30
++#define ADC_SQR2   0x34
++#define ADC_SQR3   0x38
++#define ADC_SQR4   0x3c
++#define ADC_DR     0x40
++
++#define ISR_ADRDY  BIT(0)
++#define ISR_EOC    BIT(2)
++#define ISR_EOS    BIT(3)
++#define CR_ADEN    BIT(0)
++#define CR_ADSTART BIT(2)
++#define CR_ADCAL   BIT(31)
++#define CFGR_RES   (3U << 3)
++#define CFGR_ALIGN BIT(5)
++
++static void adc_update_irq(Stm32L4AdcState *s)
++{
++    qemu_set_irq(s->irq, (s->isr & s->ier) != 0);
++}
++
++static unsigned int adc_resolution(Stm32L4AdcState *s)
++{
++    switch ((s->cfgr & CFGR_RES) >> 3) {
++    case 1:
++        return 10;
++    case 2:
++        return 8;
++    case 3:
++        return 6;
++    default:
++        return 12;
++    }
++}
++
++static void adc_convert(Stm32L4AdcState *s)
++{
++    unsigned int channel = (s->sqr1 >> 6) & 0x1f;
++    unsigned int resolution = adc_resolution(s);
++    uint32_t max_value = (1U << resolution) - 1;
++    uint32_t mv = channel < ARRAY_SIZE(s->input_mv) ? s->input_mv[channel] : 0;
++
++    s->dr = MIN((mv * max_value + 1650) / 3300, max_value);
++    if (s->cfgr & CFGR_ALIGN) {
++        s->dr <<= 16 - resolution;
++    }
++    s->isr |= ISR_EOC | ISR_EOS;
++    adc_update_irq(s);
++}
++
++static uint64_t adc_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Stm32L4AdcState *s = opaque;
++
++    switch (addr) {
++    case ADC_ISR: return s->isr;
++    case ADC_IER: return s->ier;
++    case ADC_CR: return s->cr;
++    case ADC_CFGR: return s->cfgr;
++    case ADC_SMPR1: return s->smpr1;
++    case ADC_SMPR2: return s->smpr2;
++    case ADC_SQR1: return s->sqr1;
++    case ADC_SQR2: return s->sqr2;
++    case ADC_SQR3: return s->sqr3;
++    case ADC_SQR4: return s->sqr4;
++    case ADC_DR:
++        s->isr &= ~(ISR_EOC | ISR_EOS);
++        adc_update_irq(s);
++        return s->dr;
++    default:
++        return 0;
++    }
++}
++
++static void adc_write(void *opaque, hwaddr addr, uint64_t value,
++                      unsigned int size)
++{
++    Stm32L4AdcState *s = opaque;
++    uint32_t val = value;
++
++    switch (addr) {
++    case ADC_ISR:
++        s->isr &= ~val; /* W1C status flags. */
++        adc_update_irq(s);
++        break;
++    case ADC_IER:
++        s->ier = val;
++        break;
++    case ADC_CR:
++        s->cr = val;
++        /* Complete software calibration immediately in this untimed model. */
++        s->cr &= ~CR_ADCAL;
++        if (val & CR_ADEN) {
++            s->isr |= ISR_ADRDY;
++        } else {
++            s->isr &= ~ISR_ADRDY;
++        }
++        adc_update_irq(s);
++        if (val & CR_ADSTART) {
++            adc_convert(s);
++            s->cr &= ~CR_ADSTART;
++        }
++        break;
++    case ADC_CFGR: s->cfgr = val; break;
++    case ADC_SMPR1: s->smpr1 = val; break;
++    case ADC_SMPR2: s->smpr2 = val; break;
++    case ADC_SQR1: s->sqr1 = val; break;
++    case ADC_SQR2: s->sqr2 = val; break;
++    case ADC_SQR3: s->sqr3 = val; break;
++    case ADC_SQR4: s->sqr4 = val; break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps adc_ops = {
++    .read = adc_read,
++    .write = adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static const VMStateDescription vmstate_adc = {
++    .name = TYPE_STM32L4_ADC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(isr, Stm32L4AdcState),
++        VMSTATE_UINT32(ier, Stm32L4AdcState),
++        VMSTATE_UINT32(cr, Stm32L4AdcState),
++        VMSTATE_UINT32(cfgr, Stm32L4AdcState),
++        VMSTATE_UINT32(smpr1, Stm32L4AdcState),
++        VMSTATE_UINT32(smpr2, Stm32L4AdcState),
++        VMSTATE_UINT32(sqr1, Stm32L4AdcState),
++        VMSTATE_UINT32(sqr2, Stm32L4AdcState),
++        VMSTATE_UINT32(sqr3, Stm32L4AdcState),
++        VMSTATE_UINT32(sqr4, Stm32L4AdcState),
++        VMSTATE_UINT32(dr, Stm32L4AdcState),
++        VMSTATE_UINT32_ARRAY(input_mv, Stm32L4AdcState, 19),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void adc_input_mv_get(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    ERRP_GUARD();
++    Stm32L4AdcState *s = STM32L4_ADC(obj);
++    uint32_t channel = GPOINTER_TO_UINT(opaque);
++
++    visit_type_uint32(v, name, &s->input_mv[channel], errp);
++}
++
++static void adc_input_mv_set(Object *obj, Visitor *v, const char *name,
++                             void *opaque, Error **errp)
++{
++    Stm32L4AdcState *s = STM32L4_ADC(obj);
++    uint32_t channel = GPOINTER_TO_UINT(opaque);
++    uint32_t value;
++
++    if (visit_type_uint32(v, name, &value, errp) && value <= 3300) {
++        s->input_mv[channel] = value;
++    } else if (!*errp) {
++        error_setg(errp, "ADC input voltage must be between 0 and 3300 mV");
++    }
++}
++
++static void adc_init(Object *obj)
++{
++    Stm32L4AdcState *s = STM32L4_ADC(obj);
++    memory_region_init_io(&s->mmio, obj, &adc_ops, s, TYPE_STM32L4_ADC, 0x400);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    for (unsigned int i = 0; i < ARRAY_SIZE(s->input_mv); i++) {
++        g_autofree char *name = g_strdup_printf("input-mv-%u", i);
++        object_property_add(obj, name, "uint32", adc_input_mv_get,
++                            adc_input_mv_set, NULL, GUINT_TO_POINTER(i));
++    }
++}
++
++static void adc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->vmsd = &vmstate_adc;
++}
++
++static const TypeInfo adc_type = {
++    .name = TYPE_STM32L4_ADC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32L4AdcState),
++    .instance_init = adc_init,
++    .class_init = adc_class_init,
++};
++
++static void adc_register_types(void)
++{
++    type_register_static(&adc_type);
++}
++
++type_init(adc_register_types)
+diff --git a/hw/arm/stm32l4_hcsr04.c b/hw/arm/stm32l4_hcsr04.c
+new file mode 100644
+index 0000000..4db1376
+--- /dev/null
++++ b/hw/arm/stm32l4_hcsr04.c
+@@ -0,0 +1,145 @@
++/*
++ * GPIO-connected HC-SR04 ultrasonic distance sensor.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "hw/arm/stm32l4_hcsr04.h"
++#include "hw/core/irq.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/timer.h"
++
++#define HCSR04_TRIGGER_MIN_NS 10000
++#define HCSR04_ECHO_DELAY_NS 10000
++
++static void hcsr04_echo_low(void *opaque)
++{
++    Stm32L4HcSr04State *s = opaque;
++    s->echo_high = false;
++    qemu_irq_lower(s->echo);
++}
++
++static void hcsr04_echo_high(void *opaque)
++{
++    Stm32L4HcSr04State *s = opaque;
++    uint64_t width_ns;
++
++    if (!s->distance_mm) {
++        return;
++    }
++    qemu_irq_raise(s->echo);
++    s->echo_high = true;
++    /* Firmware conversion is 171 mm per millisecond of echo pulse. */
++    width_ns = (uint64_t)s->distance_mm * 1000000 / 171;
++    timer_mod_ns(s->echo_end_timer,
++                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + width_ns);
++}
++
++static void hcsr04_trigger(void *opaque, int line, int level)
++{
++    Stm32L4HcSr04State *s = opaque;
++    bool high = level != 0;
++
++    if (high == s->trigger_high) {
++        return;
++    }
++    s->trigger_high = high;
++    if (high) {
++        timer_del(s->echo_start_timer);
++        timer_del(s->echo_end_timer);
++        qemu_irq_lower(s->echo);
++        s->trigger_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    } else {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        if (now - s->trigger_start_ns >= HCSR04_TRIGGER_MIN_NS) {
++            timer_mod_ns(s->echo_start_timer, now + HCSR04_ECHO_DELAY_NS);
++        } else {
++            timer_del(s->echo_start_timer);
++        }
++    }
++}
++
++static void hcsr04_distance_get(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &STM32L4_HCSR04(obj)->distance_mm, errp);
++}
++
++static void hcsr04_distance_set(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    ERRP_GUARD();
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (value > 4000) {
++        error_setg(errp, "HC-SR04 distance must be in 0..4000 mm");
++        return;
++    }
++    STM32L4_HCSR04(obj)->distance_mm = value;
++}
++
++static bool hcsr04_trigger_get(Object *obj, Error **errp)
++{
++    return STM32L4_HCSR04(obj)->trigger_high;
++}
++
++static bool hcsr04_echo_get(Object *obj, Error **errp)
++{
++    return STM32L4_HCSR04(obj)->echo_high;
++}
++
++static bool hcsr04_start_pending_get(Object *obj, Error **errp)
++{
++    return timer_pending(STM32L4_HCSR04(obj)->echo_start_timer);
++}
++
++static void hcsr04_init(Object *obj)
++{
++    Stm32L4HcSr04State *s = STM32L4_HCSR04(obj);
++
++    s->distance_mm = 1000;
++    s->echo_start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                       hcsr04_echo_high, s);
++    s->echo_end_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                     hcsr04_echo_low, s);
++    qdev_init_gpio_in_named(DEVICE(obj), hcsr04_trigger, "trigger", 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->echo, "echo", 1);
++    object_property_add(obj, "distance-mm", "uint32", hcsr04_distance_get,
++                        hcsr04_distance_set, NULL, NULL);
++    object_property_add_bool(obj, "trigger-high", hcsr04_trigger_get, NULL);
++    object_property_add_bool(obj, "echo-high", hcsr04_echo_get, NULL);
++    object_property_add_bool(obj, "echo-start-pending",
++                             hcsr04_start_pending_get, NULL);
++}
++
++static void hcsr04_finalize(Object *obj)
++{
++    Stm32L4HcSr04State *s = STM32L4_HCSR04(obj);
++    timer_free(s->echo_start_timer);
++    timer_free(s->echo_end_timer);
++}
++
++static void hcsr04_class_init(ObjectClass *klass, const void *data)
++{
++    DEVICE_CLASS(klass)->user_creatable = false;
++}
++
++static const TypeInfo hcsr04_type = {
++    .name = TYPE_STM32L4_HCSR04,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32L4HcSr04State),
++    .instance_init = hcsr04_init,
++    .instance_finalize = hcsr04_finalize,
++    .class_init = hcsr04_class_init,
++};
++
++static void hcsr04_register_types(void)
++{
++    type_register_static(&hcsr04_type);
++}
++
++type_init(hcsr04_register_types)
+diff --git a/hw/arm/stm32l4_w1.c b/hw/arm/stm32l4_w1.c
+new file mode 100644
+index 0000000..e4d8b92
+--- /dev/null
++++ b/hw/arm/stm32l4_w1.c
+@@ -0,0 +1,408 @@
++/*
++ * GPIO 1-Wire bus with DS18B20 ROM/search and scratchpad support.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "hw/arm/stm32l4_w1.h"
++#include "hw/core/irq.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/timer.h"
++
++enum {
++    W1_ROM_COMMAND,
++    W1_MATCH_ROM,
++    W1_FUNCTION_COMMAND,
++    W1_ROM_DATA,
++    W1_SCRATCHPAD,
++    W1_SEARCH,
++    W1_WRITE_SCRATCHPAD,
++};
++
++#define W1_SEARCH_ROM 0xf0
++#define W1_READ_ROM 0x33
++#define W1_MATCH_ROM_CMD 0x55
++#define W1_SKIP_ROM 0xcc
++#define W1_CONVERT_T 0x44
++#define W1_READ_SCRATCHPAD 0xbe
++#define W1_WRITE_SCRATCHPAD_CMD 0x4e
++
++static uint8_t w1_crc8(const uint8_t *data, size_t len)
++{
++    uint8_t crc = 0;
++
++    while (len--) {
++        uint8_t in = *data++;
++        for (unsigned int i = 0; i < 8; i++) {
++            uint8_t mix = (crc ^ in) & 1;
++            crc >>= 1;
++            if (mix) {
++                crc ^= 0x8c;
++            }
++            in >>= 1;
++        }
++    }
++    return crc;
++}
++
++static void w1_set_line(Stm32L4W1State *s, bool high)
++{
++    if (high) {
++        qemu_irq_raise(s->pull_down);
++    } else {
++        qemu_irq_lower(s->pull_down);
++    }
++}
++
++static uint8_t w1_present_mask(Stm32L4W1State *s)
++{
++    return s->configured;
++}
++
++static uint8_t w1_rom_byte(uint64_t rom, unsigned int index)
++{
++    return rom >> (56 - index * 8);
++}
++
++static bool w1_rom_bit(uint64_t rom, unsigned int bit)
++{
++    return (w1_rom_byte(rom, bit / 8) >> (bit % 8)) & 1;
++}
++
++static void w1_release_timer(void *opaque)
++{
++    Stm32L4W1State *s = opaque;
++    w1_set_line(s, true);
++}
++
++static bool w1_selected_sensor(Stm32L4W1State *s, unsigned int i)
++{
++    return (s->candidates & (1U << i)) && (s->selected || s->phase == W1_SEARCH);
++}
++
++static void w1_prepare_scratchpad(Stm32L4W1State *s)
++{
++    int32_t mc = 0;
++    unsigned int n = 0;
++
++    for (unsigned int i = 0; i < s->sensor_count; i++) {
++        if (w1_selected_sensor(s, i)) {
++            mc += s->sensors[i].temperature_mc;
++            n++;
++        }
++    }
++    if (n) {
++        mc /= n;
++    }
++    int32_t raw = (mc * 16) / 1000;
++    uint16_t temp = raw;
++    s->data[0] = temp & 0xff;
++    s->data[1] = temp >> 8;
++    s->data[2] = 0x4b;
++    s->data[3] = 0x46;
++    s->data[4] = 0x7f;
++    s->data[5] = 0xff;
++    s->data[6] = 0x0c;
++    s->data[7] = 0x10;
++    s->data[8] = w1_crc8(s->data, 8);
++    s->data_len = sizeof(s->data);
++    s->data_pos = 0;
++}
++
++static void w1_command(Stm32L4W1State *s, uint8_t cmd)
++{
++    switch (cmd) {
++    case W1_SEARCH_ROM:
++        s->phase = W1_SEARCH;
++        s->search_bit = 0;
++        s->search_phase = 0;
++        s->candidates = w1_present_mask(s);
++        break;
++    case W1_READ_ROM:
++        s->phase = W1_ROM_DATA;
++        s->data_len = 8;
++        s->data_pos = 0;
++        for (unsigned int i = 0; i < 8; i++) {
++            s->data[i] = s->sensor_count ? w1_rom_byte(s->sensors[0].rom, i) : 0xff;
++        }
++        break;
++    case W1_MATCH_ROM_CMD:
++        s->phase = W1_MATCH_ROM;
++        s->byte = 0;
++        s->bit = 0;
++        s->data_pos = 0;
++        break;
++    case W1_SKIP_ROM:
++        s->selected = true;
++        s->candidates = w1_present_mask(s);
++        s->phase = W1_FUNCTION_COMMAND;
++        break;
++    default:
++        s->phase = W1_ROM_COMMAND;
++        break;
++    }
++}
++
++static void w1_function_command(Stm32L4W1State *s, uint8_t cmd)
++{
++    if (cmd == W1_CONVERT_T) {
++        s->phase = W1_ROM_COMMAND;
++    } else if (cmd == W1_READ_SCRATCHPAD) {
++        w1_prepare_scratchpad(s);
++        s->phase = W1_SCRATCHPAD;
++    } else if (cmd == W1_WRITE_SCRATCHPAD_CMD) {
++        s->phase = W1_WRITE_SCRATCHPAD;
++        s->data_pos = 0;
++    } else {
++        s->phase = W1_ROM_COMMAND;
++    }
++}
++
++static bool w1_output_bit(Stm32L4W1State *s)
++{
++    if (s->phase == W1_SEARCH) {
++        bool value = true;
++        for (unsigned int i = 0; i < s->sensor_count; i++) {
++            if (s->candidates & (1U << i)) {
++                bool id_bit = w1_rom_bit(s->sensors[i].rom, s->search_bit);
++                if (s->search_phase == 0) {
++                    value &= id_bit;
++                } else {
++                    value &= !id_bit;
++                }
++            }
++        }
++        return value;
++    }
++    if (s->phase == W1_ROM_DATA || s->phase == W1_SCRATCHPAD) {
++        if (s->data_pos >= s->data_len) {
++            return true;
++        }
++        return (s->data[s->data_pos] >> s->bit) & 1;
++    }
++    return true;
++}
++
++static void w1_read_advance(Stm32L4W1State *s)
++{
++    if (s->phase == W1_SEARCH) {
++        s->search_phase++;
++    } else if (s->phase == W1_ROM_DATA || s->phase == W1_SCRATCHPAD) {
++        if (++s->bit == 8) {
++            s->bit = 0;
++            s->data_pos++;
++        }
++    }
++}
++
++static void w1_write_bit(Stm32L4W1State *s, bool value)
++{
++    if (s->phase == W1_SEARCH && s->search_phase == 2 &&
++        s->search_bit < 64) {
++        for (unsigned int i = 0; i < s->sensor_count; i++) {
++            if (w1_rom_bit(s->sensors[i].rom, s->search_bit) != value) {
++                s->candidates &= ~(1U << i);
++            }
++        }
++        s->search_phase = 0;
++        if (++s->search_bit == 64) {
++            s->phase = W1_ROM_COMMAND;
++            s->selected = s->candidates != 0;
++        }
++        return;
++    }
++
++    s->byte |= (uint8_t)value << s->bit;
++    if (++s->bit != 8) {
++        return;
++    }
++    uint8_t byte = s->byte;
++    s->byte = 0;
++    s->bit = 0;
++    switch (s->phase) {
++    case W1_ROM_COMMAND:
++        w1_command(s, byte);
++        break;
++    case W1_MATCH_ROM:
++        s->data[s->data_pos++] = byte;
++        if (s->data_pos == 8) {
++            uint64_t rom = 0;
++            for (unsigned int i = 0; i < 8; i++) {
++                rom = (rom << 8) | s->data[i];
++            }
++            s->candidates = 0;
++            for (unsigned int i = 0; i < s->sensor_count; i++) {
++                if (s->sensors[i].rom == rom) {
++                    s->candidates |= 1U << i;
++                }
++            }
++            s->selected = s->candidates != 0;
++            s->phase = W1_FUNCTION_COMMAND;
++        }
++        break;
++    case W1_FUNCTION_COMMAND:
++        w1_function_command(s, byte);
++        break;
++    case W1_WRITE_SCRATCHPAD:
++        s->data[s->data_pos++] = byte;
++        if (s->data_pos == 3) {
++            s->phase = W1_ROM_COMMAND;
++            s->data_pos = 0;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void w1_master_drive(void *opaque, int line, int level)
++{
++    Stm32L4W1State *s = opaque;
++    bool low = !level;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (low == s->master_low) {
++        return;
++    }
++    s->master_low = low;
++    if (low) {
++        s->low_since_ns = now;
++        s->read_slot = (s->phase == W1_SEARCH && s->search_phase < 2) ||
++                       s->phase == W1_ROM_DATA ||
++                       s->phase == W1_SCRATCHPAD;
++        if (s->read_slot && !w1_output_bit(s)) {
++            w1_set_line(s, false);
++            timer_mod_ns(s->release_timer, now + 45000);
++        }
++        return;
++    }
++
++    int64_t width = now - s->low_since_ns;
++    if (width >= 400000) {
++        s->phase = W1_ROM_COMMAND;
++        s->byte = 0;
++        s->bit = 0;
++        s->data_pos = 0;
++        s->search_bit = 0;
++        s->search_phase = 0;
++        s->candidates = w1_present_mask(s);
++        s->selected = false;
++        s->read_slot = false;
++        if (s->configured) {
++            w1_set_line(s, false);
++            timer_mod_ns(s->release_timer, now + 150000);
++        } else {
++            w1_set_line(s, true);
++        }
++    } else if (s->read_slot) {
++        w1_read_advance(s);
++        s->read_slot = false;
++    } else {
++        /* Allow TCG instruction/timer jitter around the nominal 6 us slot. */
++        w1_write_bit(s, width < 40000);
++    }
++}
++
++static void w1_property_get(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    Stm32L4W1State *s = STM32L4_W1(obj);
++    uintptr_t encoded = (uintptr_t)opaque;
++    unsigned int index = encoded & 0xff;
++    bool temperature = encoded & 0x100;
++    if (temperature) {
++        int64_t value = s->sensors[index].temperature_mc;
++        visit_type_int64(v, name, &value, errp);
++    } else {
++        uint64_t value = s->sensors[index].rom;
++        visit_type_uint64(v, name, &value, errp);
++    }
++}
++
++static void w1_property_set(Object *obj, Visitor *v, const char *name,
++                            void *opaque, Error **errp)
++{
++    ERRP_GUARD();
++    Stm32L4W1State *s = STM32L4_W1(obj);
++    uintptr_t encoded = (uintptr_t)opaque;
++    unsigned int index = encoded & 0xff;
++    bool temperature = encoded & 0x100;
++    if (temperature) {
++        int64_t value;
++        if (visit_type_int64(v, name, &value, errp)) {
++            if (value < -55000 || value > 125000) {
++                error_setg(errp, "DS18B20 temperature must be in -55000..125000 mC");
++                return;
++            }
++            s->sensors[index].temperature_mc = value;
++        }
++    } else {
++        uint64_t value;
++        if (visit_type_uint64(v, name, &value, errp)) {
++            s->sensors[index].rom = value;
++            if (value && index >= s->sensor_count) {
++                s->sensor_count = index + 1;
++            }
++            if (value) {
++                s->configured |= 1U << index;
++            } else {
++                s->configured &= ~(1U << index);
++            }
++        }
++    }
++}
++
++static void w1_init(Object *obj)
++{
++    Stm32L4W1State *s = STM32L4_W1(obj);
++    s->phase = W1_ROM_COMMAND;
++    s->configured = 0;
++    s->release_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, w1_release_timer, s);
++    qdev_init_gpio_in_named(DEVICE(obj), w1_master_drive, "master-drive", 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->pull_down, "pull-down", 1);
++    for (unsigned int i = 0; i < STM32L4_W1_MAX_DEVICES; i++) {
++        g_autofree char *rom_name = g_strdup_printf("rom-id-%u", i);
++        g_autofree char *temp_name = g_strdup_printf("temperature-milli-c-%u", i);
++        object_property_add(obj, rom_name, "uint64", w1_property_get,
++                            w1_property_set, NULL, GUINT_TO_POINTER(i));
++        object_property_add(obj, temp_name, "int", w1_property_get,
++                            w1_property_set, NULL,
++                            GUINT_TO_POINTER(i | 0x100));
++    }
++    w1_set_line(s, true);
++}
++
++static void w1_finalize(Object *obj)
++{
++    Stm32L4W1State *s = STM32L4_W1(obj);
++    timer_free(s->release_timer);
++}
++
++static void w1_realize(DeviceState *dev, Error **errp)
++{
++    w1_set_line(STM32L4_W1(dev), true);
++}
++
++static void w1_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->user_creatable = false;
++    dc->realize = w1_realize;
++}
++
++static const TypeInfo w1_type = {
++    .name = TYPE_STM32L4_W1,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32L4W1State),
++    .instance_init = w1_init,
++    .instance_finalize = w1_finalize,
++    .class_init = w1_class_init,
++};
++
++static void w1_register_types(void)
++{
++    type_register_static(&w1_type);
++}
++
++type_init(w1_register_types)
+diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
+index 39b8cdf..46b6d5f 100644
+--- a/hw/arm/stm32l4x5_soc.c
++++ b/hw/arm/stm32l4x5_soc.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/bswap.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "system/address-spaces.h"
+@@ -31,17 +32,51 @@
+ #include "hw/char/stm32l4x5_usart.h"
+ #include "hw/gpio/stm32l4x5_gpio.h"
+ #include "hw/core/qdev-clock.h"
++#include "hw/core/qdev-properties.h"
+ #include "hw/misc/unimp.h"
++#include "hw/ssi/ssi.h"
+ 
+ #define FLASH_BASE_ADDRESS 0x08000000
+ #define SRAM1_BASE_ADDRESS 0x20000000
+-#define SRAM1_SIZE (96 * KiB)
+ #define SRAM2_BASE_ADDRESS 0x10000000
+-#define SRAM2_SIZE (32 * KiB)
+ 
+ #define EXTI_ADDR 0x40010400
+ #define SYSCFG_ADDR 0x40010000
+ 
++static uint64_t stm32l4x5_flash_boot_alias_read(void *opaque, hwaddr addr,
++                                                unsigned size)
++{
++    Stm32l4x5SocState *s = opaque;
++    uint8_t bytes[4] = {0};
++
++    address_space_read(&address_space_memory,
++                       FLASH_BASE_ADDRESS + s->flash_boot_offset + addr,
++                       MEMTXATTRS_UNSPECIFIED, bytes, size);
++    switch (size) {
++    case 1:
++        return bytes[0];
++    case 2:
++        return lduw_le_p(bytes);
++    case 4:
++        return ldl_le_p(bytes);
++    default:
++        g_assert_not_reached();
++    }
++}
++
++static const MemoryRegionOps stm32l4x5_flash_boot_alias_ops = {
++    .read = stm32l4x5_flash_boot_alias_read,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
+ #define NUM_EXTI_IRQ 40
+ /* Match exti line connections with their CPU IRQ number */
+ /* See Vector Table (Reference Manual p.396) */
+@@ -161,6 +196,11 @@ static void stm32l4x5_soc_initfn(Object *obj)
+     }
+     object_initialize_child(obj, "lpuart1", &s->lpuart,
+                             TYPE_STM32L4X5_LPUART);
++    object_initialize_child(obj, "can1", &s->can1, TYPE_STM32_BXCAN);
++    object_initialize_child(obj, "spi1", &s->spi1, TYPE_STM32F2XX_SPI);
++    object_initialize_child(obj, "adc1", &s->adc, TYPE_STM32L4_ADC);
++    object_initialize_child(obj, "w1", &s->w1, TYPE_STM32L4_W1);
++    object_initialize_child(obj, "hcsr04", &s->hcsr04, TYPE_STM32L4_HCSR04);
+ }
+ 
+ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -177,24 +217,38 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+                                 sc->flash_size, errp)) {
+         return;
+     }
+-    memory_region_init_alias(&s->flash_alias, OBJECT(dev_soc),
+-                             "flash_boot_alias", &s->flash, 0,
+-                             sc->flash_size);
++    if (s->flash_boot_offset >= sc->flash_size) {
++        error_setg(errp, "flash boot offset is outside flash");
++        return;
++    }
++    /*
++     * Use an I/O-backed alias instead of a RAM alias: the boot offset may
++     * be unaligned (for example, MCUboot's 1 KiB header). A RAM alias at
++     * that offset produces an unaligned RAM IOTLB address in TCG.
++     */
++    memory_region_init_io(&s->flash_alias, OBJECT(dev_soc),
++                          &stm32l4x5_flash_boot_alias_ops, s,
++                          "flash_boot_alias",
++                          sc->flash_size - s->flash_boot_offset);
+ 
+     memory_region_add_subregion(system_memory, FLASH_BASE_ADDRESS, &s->flash);
+     memory_region_add_subregion(system_memory, 0, &s->flash_alias);
+ 
+-    if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1", SRAM1_SIZE,
++    if (!memory_region_init_ram(&s->sram1, OBJECT(dev_soc), "SRAM1",
++                                sc->sram1_size,
+                                 errp)) {
+         return;
+     }
+     memory_region_add_subregion(system_memory, SRAM1_BASE_ADDRESS, &s->sram1);
+ 
+-    if (!memory_region_init_ram(&s->sram2, OBJECT(dev_soc), "SRAM2", SRAM2_SIZE,
+-                                errp)) {
+-        return;
++    if (sc->sram2_size) {
++        if (!memory_region_init_ram(&s->sram2, OBJECT(dev_soc), "SRAM2",
++                                    sc->sram2_size, errp)) {
++            return;
++        }
++        memory_region_add_subregion(system_memory, SRAM2_BASE_ADDRESS,
++                                    &s->sram2);
+     }
+-    memory_region_add_subregion(system_memory, SRAM2_BASE_ADDRESS, &s->sram2);
+ 
+     object_initialize_child(OBJECT(dev_soc), "armv7m", &s->armv7m, TYPE_ARMV7M);
+     armv7m = DEVICE(&s->armv7m);
+@@ -234,6 +288,21 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+         sysbus_mmio_map(busdev, 0, stm32l4x5_gpio_cfg[i].addr);
+     }
+ 
++    qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "drive", 6,
++        qdev_get_gpio_in_named(DEVICE(&s->w1), "master-drive", 0));
++    qdev_connect_gpio_out_named(DEVICE(&s->w1), "pull-down", 0,
++        qdev_get_gpio_in_named(DEVICE(&s->gpio[0]), "onewire-drive", 6));
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->w1), errp)) {
++        return;
++    }
++    qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "drive", 4,
++        qdev_get_gpio_in_named(DEVICE(&s->hcsr04), "trigger", 0));
++    qdev_connect_gpio_out_named(DEVICE(&s->hcsr04), "echo", 0,
++        qdev_get_gpio_in(DEVICE(&s->gpio[0]), 5));
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->hcsr04), errp)) {
++        return;
++    }
++
+     /* System configuration controller */
+     busdev = SYS_BUS_DEVICE(&s->syscfg);
+     qdev_connect_clock_in(DEVICE(&s->syscfg), "clk",
+@@ -376,8 +445,20 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("I2C1",      0x40005400, 0x400);
+     create_unimplemented_device("I2C2",      0x40005800, 0x400);
+     create_unimplemented_device("I2C3",      0x40005C00, 0x400);
+-    /* RESERVED:    0x40006000, 0x400 */
+-    create_unimplemented_device("CAN1",      0x40006400, 0x400);
++    /* bxCAN controller (Zephyr's STM32 bxCAN driver). */
++    dev = DEVICE(&s->can1);
++    if (s->canbus) {
++        object_property_set_link(OBJECT(dev), "canbus", OBJECT(s->canbus),
++                                 &error_fatal);
++    }
++    busdev = SYS_BUS_DEVICE(dev);
++    if (!sysbus_realize(busdev, errp)) {
++        return;
++    }
++    sysbus_mmio_map(busdev, 0, 0x40006400);
++    for (unsigned i = 0; i < 4; i++) {
++        sysbus_connect_irq(busdev, i, qdev_get_gpio_in(armv7m, 19 + i));
++    }
+     /* RESERVED:    0x40006800, 0x400 */
+     create_unimplemented_device("PWR",       0x40007000, 0x400);
+     create_unimplemented_device("DAC1",      0x40007400, 0x400);
+@@ -397,7 +478,19 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     /* RESERVED:    0x40012000, 0x800 */
+     create_unimplemented_device("SDMMC1",    0x40012800, 0x400);
+     create_unimplemented_device("TIM1",      0x40012C00, 0x400);
+-    create_unimplemented_device("SPI1",      0x40013000, 0x400);
++    busdev = SYS_BUS_DEVICE(&s->spi1);
++    if (!sysbus_realize(busdev, errp)) {
++        return;
++    }
++    sysbus_mmio_map(busdev, 0, 0x40013000);
++    sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(armv7m, 35));
++    dev = qdev_new("w25q128");
++    if (s->spi_flash_backend) {
++        qdev_prop_set_drive(dev, "drive", s->spi_flash_backend);
++    }
++    if (!ssi_realize_and_unref(dev, s->spi1.ssi, errp)) {
++        return;
++    }
+     create_unimplemented_device("TIM8",      0x40013400, 0x400);
+     /* RESERVED:    0x40013C00, 0x400 */
+     create_unimplemented_device("TIM15",     0x40014000, 0x400);
+@@ -426,7 +519,12 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     /* AHB2 BUS */
+     /* RESERVED:    0x48002000, 0x7FDBC00 */
+     create_unimplemented_device("OTG_FS",    0x50000000, 0x40000);
+-    create_unimplemented_device("ADC",       0x50040000, 0x400);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->adc), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50040000);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->adc), 0,
++                       qdev_get_gpio_in(armv7m, 18));
+     /* RESERVED:    0x50040400, 0x20400 */
+     create_unimplemented_device("RNG",       0x50060800, 0x400);
+ 
+@@ -435,12 +533,23 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("QUADSPI",   0xA0001000, 0x400);
+ }
+ 
++static const Property stm32l4x5_soc_properties[] = {
++    DEFINE_PROP_LINK("canbus", Stm32l4x5SocState, canbus, TYPE_CAN_BUS,
++                     CanBusState *),
++    DEFINE_PROP_UINT32("flash-boot-offset", Stm32l4x5SocState,
++                       flash_boot_offset, 0),
++};
++
+ static void stm32l4x5_soc_class_init(ObjectClass *klass, const void *data)
+ {
++    Stm32l4x5SocClass *sc = STM32L4X5_SOC_CLASS(klass);
+ 
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
++    sc->sram1_size = 96 * KiB;
++    sc->sram2_size = 32 * KiB;
+     dc->realize = stm32l4x5_soc_realize;
++    device_class_set_props(dc, stm32l4x5_soc_properties);
+     /* Reason: Mapped at fixed location on the system bus */
+     dc->user_creatable = false;
+     /* No vmstate or reset required: device has no internal state */
+@@ -467,8 +576,21 @@ static void stm32l4x5xg_soc_class_init(ObjectClass *oc, const void *data)
+     ssc->flash_size = 1 * MiB;
+ }
+ 
++static void stm32l431_soc_class_init(ObjectClass *oc, const void *data)
++{
++    Stm32l4x5SocClass *sc = STM32L4X5_SOC_CLASS(oc);
++
++    sc->flash_size = 256 * KiB;
++    sc->sram1_size = 64 * KiB;
++    sc->sram2_size = 0;
++}
++
+ static const TypeInfo stm32l4x5_soc_types[] = {
+     {
++        .name           = TYPE_STM32L431_SOC,
++        .parent         = TYPE_STM32L4X5_SOC,
++        .class_init     = stm32l431_soc_class_init,
++    }, {
+         .name           = TYPE_STM32L4X5XC_SOC,
+         .parent         = TYPE_STM32L4X5_SOC,
+         .class_init     = stm32l4x5xc_soc_class_init,
+diff --git a/hw/block/m25p80.c b/hw/block/m25p80.c
+index 545e0b5..a1a0bbf 100644
+--- a/hw/block/m25p80.c
++++ b/hw/block/m25p80.c
+@@ -356,6 +356,7 @@ static const FlashPartInfo known_devices[] = {
+     { INFO("w25q32dw",    0xef6016,      0,  64 << 10,  64, ER_4K) },
+     { INFO("w25x64",      0xef3017,      0,  64 << 10, 128, ER_4K) },
+     { INFO("w25q64",      0xef4017,      0,  64 << 10, 128, ER_4K) },
++    { INFO("w25q128",     0xef4018,      0,  64 << 10, 256, ER_4K) },
+     { INFO("w25q80",      0xef5014,      0,  64 << 10,  16, ER_4K) },
+     { INFO("w25q80bl",    0xef4014,      0,  64 << 10,  16, ER_4K),
+       .sfdp_read = m25p80_sfdp_w25q80bl },
+diff --git a/hw/gpio/stm32l4x5_gpio.c b/hw/gpio/stm32l4x5_gpio.c
+index 92fa397..ff6c101 100644
+--- a/hw/gpio/stm32l4x5_gpio.c
++++ b/hw/gpio/stm32l4x5_gpio.c
+@@ -116,6 +116,19 @@ static void stm32l4x5_gpio_set(void *opaque, int line, int level)
+     update_gpio_idr(s);
+ }
+ 
++static void stm32l4x5_gpio_onewire_set(void *opaque, int line, int level)
++{
++    Stm32l4x5GpioState *s = opaque;
++    s->onewire_pins_connected |= 1U << line;
++    s->disconnected_pins &= ~(1U << line);
++    if (level) {
++        s->onewire_pins_low &= ~(1U << line);
++    } else {
++        s->onewire_pins_low |= 1U << line;
++    }
++    update_gpio_idr(s);
++}
++
+ 
+ static void update_gpio_idr(Stm32l4x5GpioState *s)
+ {
+@@ -133,7 +146,10 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+                 new_idr_mask |= (1 << i);
+             /* open-drain ODR 1 */
+             } else if (!(s->disconnected_pins & (1 << i)) &&
+-                       !(s->pins_connected_high & (1 << i))) {
++                       (((s->onewire_pins_connected & (1 << i)) &&
++                         (s->onewire_pins_low & (1 << i))) ||
++                        (!(s->onewire_pins_connected & (1 << i)) &&
++                         !(s->pins_connected_high & (1 << i))))) {
+                 /* open-drain ODR 1 with pin connected low */
+                 new_idr_mask |= (1 << i);
+                 new_idr &= ~(1 << i);
+@@ -150,8 +166,11 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+              * the value is floating.
+              */
+         /* input or analog mode with connected pin */
+-        } else if (!(s->disconnected_pins & (1 << i))) {
+-            if (s->pins_connected_high & (1 << i)) {
++        } else if ((s->onewire_pins_connected & (1 << i)) ||
++                   !(s->disconnected_pins & (1 << i))) {
++            if ((s->onewire_pins_connected & (1 << i)) ?
++                !(s->onewire_pins_low & (1 << i)) :
++                (s->pins_connected_high & (1 << i))) {
+                 /* pin high */
+                 new_idr_mask |= (1 << i);
+                 new_idr |= (1 << i);
+@@ -195,6 +214,14 @@ static void update_gpio_idr(Stm32l4x5GpioState *s)
+     }
+ }
+ 
++static void update_gpio_drive(Stm32l4x5GpioState *s)
++{
++    for (int i = 0; i < GPIO_NUM_PINS; i++) {
++        bool released = !is_output(s, i) || (s->odr & (1U << i));
++        qemu_set_irq(s->drive[i], released);
++    }
++}
++
+ /*
+  * Return mask of pins that are both configured in output
+  * mode and externally driven (except pins in open-drain
+@@ -266,6 +293,7 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
+     case GPIO_MODER:
+         s->moder = value;
+         disconnect_gpio_pins(s, get_gpio_pinmask_to_disconnect(s));
++        update_gpio_drive(s);
+         qemu_log_mask(LOG_UNIMP,
+                       "%s: Analog and AF modes aren't supported\n\
+                        Analog and AF mode behave like input mode\n",
+@@ -274,6 +302,7 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
+     case GPIO_OTYPER:
+         s->otyper = value & ~RESERVED_BITS_MASK;
+         disconnect_gpio_pins(s, get_gpio_pinmask_to_disconnect(s));
++        update_gpio_drive(s);
+         return;
+     case GPIO_OSPEEDR:
+         qemu_log_mask(LOG_UNIMP,
+@@ -294,6 +323,7 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
+     case GPIO_ODR:
+         s->odr = value & ~RESERVED_BITS_MASK;
+         update_gpio_idr(s);
++        update_gpio_drive(s);
+         return;
+     case GPIO_BSRR: {
+         uint32_t bits_to_reset = (value & RESERVED_BITS_MASK) >> GPIO_NUM_PINS;
+@@ -302,6 +332,7 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
+         s->odr &= ~bits_to_reset;
+         s->odr |= bits_to_set;
+         update_gpio_idr(s);
++        update_gpio_drive(s);
+         return;
+     }
+     case GPIO_LCKR:
+@@ -326,6 +357,7 @@ static void stm32l4x5_gpio_write(void *opaque, hwaddr addr,
+         uint32_t bits_to_reset = value & ~RESERVED_BITS_MASK;
+         s->odr &= ~bits_to_reset;
+         update_gpio_idr(s);
++        update_gpio_drive(s);
+         return;
+     }
+     case GPIO_ASCR:
+@@ -405,13 +437,20 @@ static void stm32l4x5_gpio_init(Object *obj)
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
+ 
+     qdev_init_gpio_out(DEVICE(obj), s->pin, GPIO_NUM_PINS);
++    qdev_init_gpio_out_named(DEVICE(obj), s->drive, "drive", GPIO_NUM_PINS);
+     qdev_init_gpio_in(DEVICE(obj), stm32l4x5_gpio_set, GPIO_NUM_PINS);
++    qdev_init_gpio_in_named(DEVICE(obj), stm32l4x5_gpio_onewire_set,
++                            "onewire-drive", GPIO_NUM_PINS);
+ 
+     s->clk = qdev_init_clock_in(DEVICE(s), "clk", NULL, s, 0);
+ 
+     object_property_add(obj, "disconnected-pins", "uint16",
+                         disconnected_pins_get, disconnected_pins_set,
+                         NULL, &s->disconnected_pins);
++    object_property_add_uint32_ptr(obj, "mode-state", &s->moder,
++                                   OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(obj, "output-state", &s->odr,
++                                   OBJ_PROP_FLAG_READ);
+     object_property_add(obj, "clock-freq-hz", "uint32",
+                         clock_freq_get, NULL, NULL, NULL);
+ }
+@@ -427,7 +466,7 @@ static void stm32l4x5_gpio_realize(DeviceState *dev, Error **errp)
+ 
+ static const VMStateDescription vmstate_stm32l4x5_gpio = {
+     .name = TYPE_STM32L4X5_GPIO,
+-    .version_id = 2,
++    .version_id = 4,
+     .minimum_version_id = 2,
+     .fields = (VMStateField[]){
+         VMSTATE_UINT32(moder, Stm32l4x5GpioState),
+@@ -442,6 +481,8 @@ static const VMStateDescription vmstate_stm32l4x5_gpio = {
+         VMSTATE_UINT32(ascr, Stm32l4x5GpioState),
+         VMSTATE_UINT16(disconnected_pins, Stm32l4x5GpioState),
+         VMSTATE_UINT16(pins_connected_high, Stm32l4x5GpioState),
++        VMSTATE_UINT16(onewire_pins_low, Stm32l4x5GpioState),
++        VMSTATE_UINT16(onewire_pins_connected, Stm32l4x5GpioState),
+         VMSTATE_CLOCK(clk, Stm32l4x5GpioState),
+         VMSTATE_END_OF_LIST()
+     }
+diff --git a/hw/net/Kconfig b/hw/net/Kconfig
+index b56a173..81ad153 100644
+--- a/hw/net/Kconfig
++++ b/hw/net/Kconfig
+@@ -136,6 +136,10 @@ config ROCKER
+ config CAN_BUS
+     bool
+ 
++config STM32_BXCAN
++    bool
++    select CAN_BUS
++
+ config CAN_SJA1000
+     bool
+     default y if PCI_DEVICES
+diff --git a/hw/net/can/meson.build b/hw/net/can/meson.build
+index 401afde..15c083f 100644
+--- a/hw/net/can/meson.build
++++ b/hw/net/can/meson.build
+@@ -1,4 +1,5 @@
+ system_ss.add(when: 'CONFIG_CAN_SJA1000', if_true: files('can_sja1000.c'))
++system_ss.add(when: 'CONFIG_STM32_BXCAN', if_true: files('stm32_bxcan.c'))
+ system_ss.add(when: 'CONFIG_CAN_PCI', if_true: files('can_kvaser_pci.c'))
+ system_ss.add(when: 'CONFIG_CAN_PCI', if_true: files('can_pcm3680_pci.c'))
+ system_ss.add(when: 'CONFIG_CAN_PCI', if_true: files('can_mioe3680_pci.c'))
+diff --git a/hw/net/can/stm32_bxcan.c b/hw/net/can/stm32_bxcan.c
+new file mode 100644
+index 0000000..804b932
+--- /dev/null
++++ b/hw/net/can/stm32_bxcan.c
+@@ -0,0 +1,419 @@
++/*
++ * Minimal STM32 bxCAN controller model for STM32L4xx.
++ *
++ * Copyright (C) 2026 Jaster-PRJ
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/net/can/stm32_bxcan.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++
++#define REG_MCR       0x000
++#define REG_MSR       0x004
++#define REG_TSR       0x008
++#define REG_RF0R      0x00c
++#define REG_RF1R      0x010
++#define REG_IER       0x014
++#define REG_ESR       0x018
++#define REG_BTR       0x01c
++#define REG_TX_BASE   0x180
++#define REG_RX_BASE   0x1b0
++#define REG_FMR       0x200
++#define REG_FM1R      0x204
++#define REG_FS1R      0x20c
++#define REG_FFA1R     0x214
++#define REG_FA1R      0x21c
++#define REG_FILTERS   0x240
++
++#define MCR_INRQ      BIT(0)
++#define MSR_INAK      BIT(0)
++#define TSR_RQCP(n)   BIT((n) * 8)
++#define TSR_TXOK(n)   BIT((n) * 8 + 1)
++#define TSR_TME(n)    BIT( n + 26)
++#define TSR_TME_ALL   (TSR_TME(0) | TSR_TME(1) | TSR_TME(2))
++#define TSR_RQCP_ALL  (TSR_RQCP(0) | TSR_RQCP(1) | TSR_RQCP(2))
++#define RF_FMP_MASK   0x3
++#define RF_FULL       BIT(3)
++#define RF_FOVR       BIT(4)
++#define RF_RFOM       BIT(5)
++#define IER_TMEIE     BIT(0)
++#define IER_FMPIE0    BIT(1)
++#define IER_FFIE0     BIT(2)
++#define IER_FOVIE0    BIT(3)
++#define IER_FMPIE1    BIT(4)
++#define IER_FFIE1     BIT(5)
++#define IER_FOVIE1    BIT(6)
++#define IER_ERRIE     BIT(15)
++#define IER_LECIE     BIT(16)
++#define IER_BOFIE     BIT(17)
++#define IER_EPVIE     BIT(18)
++#define IER_EWGIE     BIT(19)
++
++static void bxcan_update_irq(Stm32BxCanState *s)
++{
++    uint32_t ier = s->regs[REG_IER / 4];
++    uint32_t tsr = s->regs[REG_TSR / 4];
++    uint32_t rf0r = s->regs[REG_RF0R / 4];
++    uint32_t rf1r = s->regs[REG_RF1R / 4];
++    uint32_t esr = s->regs[REG_ESR / 4];
++
++    qemu_set_irq(s->irq[0], (ier & IER_TMEIE) && (tsr & TSR_RQCP_ALL));
++    qemu_set_irq(s->irq[1], ((ier & IER_FMPIE0) && (rf0r & RF_FMP_MASK)) ||
++                             ((ier & IER_FFIE0) && (rf0r & RF_FULL)) ||
++                             ((ier & IER_FOVIE0) && (rf0r & RF_FOVR)));
++    qemu_set_irq(s->irq[2], ((ier & IER_FMPIE1) && (rf1r & RF_FMP_MASK)) ||
++                             ((ier & IER_FFIE1) && (rf1r & RF_FULL)) ||
++                             ((ier & IER_FOVIE1) && (rf1r & RF_FOVR)));
++    qemu_set_irq(s->irq[3],
++                 ((ier & IER_ERRIE) && (esr & 0x7)) ||
++                 ((ier & IER_LECIE) && (esr & 0x70)) ||
++                 ((ier & IER_BOFIE) && (esr & BIT(2))) ||
++                 ((ier & IER_EPVIE) && (esr & BIT(1))) ||
++                 ((ier & IER_EWGIE) && (esr & BIT(0))));
++}
++
++static uint32_t bxcan_frame_rir(const qemu_can_frame *frame)
++{
++    uint32_t rir = 0;
++
++    if (frame->can_id & QEMU_CAN_EFF_FLAG) {
++        rir = ((frame->can_id & QEMU_CAN_EFF_MASK) << 3) | BIT(2);
++    } else {
++        rir = (frame->can_id & QEMU_CAN_SFF_MASK) << 21;
++    }
++    if (frame->can_id & QEMU_CAN_RTR_FLAG) {
++        rir |= BIT(1);
++    }
++    return rir;
++}
++
++static void bxcan_update_rx_mailbox(Stm32BxCanState *s, int fifo)
++{
++    uint32_t base = (fifo ? REG_RX_BASE + 0x10 : REG_RX_BASE) / 4;
++    const qemu_can_frame *frame;
++    uint32_t rdlr = 0;
++    uint32_t rdhr = 0;
++
++    if (!s->rx_count[fifo]) {
++        return;
++    }
++    frame = &s->rx_fifo[fifo][s->rx_head[fifo]];
++    for (int i = 0; i < 4 && i < frame->can_dlc; i++) {
++        rdlr |= (uint32_t)frame->data[i] << (i * 8);
++    }
++    for (int i = 4; i < 8 && i < frame->can_dlc; i++) {
++        rdhr |= (uint32_t)frame->data[i] << ((i - 4) * 8);
++    }
++    s->regs[base] = bxcan_frame_rir(frame);
++    s->regs[base + 1] = (frame->can_dlc & 0xf) |
++                        ((s->rx_filter_bank[fifo][s->rx_head[fifo]] & 0xff) << 8);
++    s->regs[base + 2] = rdlr;
++    s->regs[base + 3] = rdhr;
++}
++
++static uint32_t bxcan_filter_id(const qemu_can_frame *frame)
++{
++    return bxcan_frame_rir(frame);
++}
++
++/* Match the bxCAN 32-bit identifier/mask filter layout used by Zephyr. */
++static bool bxcan_filter_match(Stm32BxCanState *s,
++                               const qemu_can_frame *frame, int *bank_out)
++{
++    uint32_t active = s->regs[REG_FA1R / 4];
++    uint32_t scale = s->regs[REG_FS1R / 4];
++    uint32_t list = s->regs[REG_FM1R / 4];
++    uint32_t id = bxcan_filter_id(frame);
++
++    for (int bank = 0; bank < 14; bank++) {
++        uint32_t base;
++        uint32_t fr1;
++        uint32_t fr2;
++
++        if (!(active & BIT(bank))) {
++            continue;
++        }
++        base = (REG_FILTERS + bank * 8) / 4;
++        fr1 = s->regs[base];
++        fr2 = s->regs[base + 1];
++
++        if (scale & BIT(bank)) {
++            if (list & BIT(bank)) {
++                if (id == fr1 || id == fr2) {
++                    *bank_out = bank;
++                    return true;
++                }
++            } else if ((id & fr2) == (fr1 & fr2)) {
++                *bank_out = bank;
++                return true;
++            }
++        } else {
++            /* Four 16-bit filters per bank, as used for standard IDs. */
++            uint16_t slots[4] = { fr1 >> 16, fr1, fr2 >> 16, fr2 };
++            uint16_t candidate = (frame->can_id & QEMU_CAN_EFF_FLAG) ?
++                ((frame->can_id & QEMU_CAN_EFF_MASK) >> 13) :
++                ((frame->can_id & QEMU_CAN_SFF_MASK) << 5);
++
++            for (int slot = 0; slot < 4; slot++) {
++                uint16_t f = slots[slot];
++                if (list & BIT(bank)) {
++                    if (candidate == f) {
++                        *bank_out = bank;
++                        return true;
++                    }
++                } else {
++                    /* 16-bit list format pairs ID and mask by half-bank. */
++                    uint16_t mask = slots[(slot & 2) + ((slot + 1) & 1)];
++                    uint16_t fid = slots[slot & 2];
++                    if ((candidate & mask) == (fid & mask)) {
++                        *bank_out = bank;
++                        return true;
++                    }
++                }
++            }
++        }
++    }
++    return false;
++}
++
++static bool bxcan_can_receive(CanBusClientState *client)
++{
++    Stm32BxCanState *s = container_of(client, Stm32BxCanState, bus_client);
++    return !(s->regs[REG_MCR / 4] & MCR_INRQ);
++}
++
++static ssize_t bxcan_receive(CanBusClientState *client,
++                             const qemu_can_frame *frames, size_t count)
++{
++    Stm32BxCanState *s = container_of(client, Stm32BxCanState, bus_client);
++    int accepted = 0;
++
++    for (size_t i = 0; i < count; i++) {
++        int bank;
++        int fifo;
++        int tail;
++        uint32_t *rf;
++
++        if ((frames[i].flags & QEMU_CAN_FRMF_TYPE_FD) ||
++            frames[i].can_dlc > 8 ||
++            !bxcan_filter_match(s, &frames[i], &bank)) {
++            continue;
++        }
++        fifo = !!(s->regs[REG_FFA1R / 4] & BIT(bank));
++        if (s->rx_count[fifo] == 3) {
++            s->regs[(fifo ? REG_RF1R : REG_RF0R) / 4] |= RF_FOVR;
++            continue;
++        }
++        tail = (s->rx_head[fifo] + s->rx_count[fifo]) % 3;
++        s->rx_fifo[fifo][tail] = frames[i];
++        s->rx_filter_bank[fifo][tail] = bank;
++        s->rx_count[fifo]++;
++        rf = &s->regs[(fifo ? REG_RF1R : REG_RF0R) / 4];
++        *rf = (*rf & ~RF_FMP_MASK) | s->rx_count[fifo];
++        if (s->rx_count[fifo] == 3) {
++            *rf |= RF_FULL;
++        }
++
++        bxcan_update_rx_mailbox(s, fifo);
++        accepted++;
++    }
++    bxcan_update_irq(s);
++    return accepted;
++}
++
++static CanBusClientInfo bxcan_bus_client_info = {
++    .can_receive = bxcan_can_receive,
++    .receive = bxcan_receive,
++};
++
++static void bxcan_transmit(Stm32BxCanState *s, unsigned mailbox)
++{
++    uint32_t base = (REG_TX_BASE + mailbox * 0x10) / 4;
++    uint32_t tir = s->regs[base];
++    uint32_t tdtr = s->regs[base + 1];
++    qemu_can_frame frame = { 0 };
++
++    if (tir & BIT(2)) {
++        frame.can_id = ((tir >> 3) & QEMU_CAN_EFF_MASK) | QEMU_CAN_EFF_FLAG;
++    } else {
++        frame.can_id = (tir >> 21) & QEMU_CAN_SFF_MASK;
++    }
++    if (tir & BIT(1)) {
++        frame.can_id |= QEMU_CAN_RTR_FLAG;
++    }
++    frame.can_dlc = MIN(tdtr & 0xf, 8);
++    for (int i = 0; i < 4; i++) {
++        frame.data[i] = (s->regs[base + 2] >> (i * 8)) & 0xff;
++        frame.data[i + 4] = (s->regs[base + 3] >> (i * 8)) & 0xff;
++    }
++
++    if (s->canbus) {
++        can_bus_client_send(&s->bus_client, &frame, 1);
++    }
++    s->regs[REG_TSR / 4] |= TSR_RQCP(mailbox) | TSR_TXOK(mailbox) |
++                            TSR_TME(mailbox);
++    bxcan_update_irq(s);
++}
++
++static uint64_t bxcan_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Stm32BxCanState *s = opaque;
++    uint32_t aligned = offset & ~3;
++    uint32_t value;
++
++    if (aligned >= sizeof(s->regs)) {
++        return 0;
++    }
++    value = s->regs[aligned / 4];
++    if (aligned == REG_MSR) {
++        value = (value & ~MSR_INAK) |
++                ((s->regs[REG_MCR / 4] & MCR_INRQ) ? MSR_INAK : 0);
++    }
++    return value >> ((offset & 3) * 8);
++}
++
++static void bxcan_write(void *opaque, hwaddr offset, uint64_t value,
++                        unsigned size)
++{
++    Stm32BxCanState *s = opaque;
++    uint32_t aligned = offset & ~3;
++    uint32_t val = value << ((offset & 3) * 8);
++    uint32_t *reg;
++
++    if (aligned >= sizeof(s->regs)) {
++        return;
++    }
++    reg = &s->regs[aligned / 4];
++
++    switch (aligned) {
++    case REG_MCR:
++        *reg = val;
++        bxcan_update_irq(s);
++        return;
++    case REG_TSR:
++        for (unsigned mailbox = 0; mailbox < 3; mailbox++) {
++            if (val & TSR_RQCP(mailbox)) {
++                *reg &= ~(0xfU << (mailbox * 8));
++            }
++        }
++        *reg |= TSR_TME_ALL;
++        break;
++    case REG_RF0R:
++    case REG_RF1R: {
++        int fifo = aligned == REG_RF1R;
++        if (val & RF_RFOM) {
++            if (s->rx_count[fifo]) {
++                s->rx_head[fifo] = (s->rx_head[fifo] + 1) % 3;
++                s->rx_count[fifo]--;
++            }
++            *reg = (*reg & ~(RF_FMP_MASK | RF_FULL)) | s->rx_count[fifo];
++            bxcan_update_rx_mailbox(s, fifo);
++        }
++        if (val & RF_FOVR) {
++            *reg &= ~RF_FOVR;
++        }
++        break;
++    }
++    case REG_IER:
++        *reg = val;
++        break;
++    default:
++        *reg = val;
++        if (aligned >= REG_TX_BASE && aligned < REG_TX_BASE + 3 * 0x10 &&
++            ((aligned - REG_TX_BASE) % 0x10) == 0 && (val & BIT(0))) {
++            bxcan_transmit(s, (aligned - REG_TX_BASE) / 0x10);
++            return;
++        }
++        break;
++    }
++    bxcan_update_irq(s);
++}
++
++static const MemoryRegionOps bxcan_ops = {
++    .read = bxcan_read,
++    .write = bxcan_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++        .unaligned = true,
++    },
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++        .unaligned = false,
++    },
++};
++
++static void bxcan_reset_hold(Object *obj, ResetType type)
++{
++    Stm32BxCanState *s = STM32_BXCAN(obj);
++
++    (void)type;
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->rx_fifo, 0, sizeof(s->rx_fifo));
++    memset(s->rx_head, 0, sizeof(s->rx_head));
++    memset(s->rx_count, 0, sizeof(s->rx_count));
++    s->regs[REG_MCR / 4] = MCR_INRQ;
++    s->regs[REG_TSR / 4] = TSR_TME_ALL;
++    s->regs[REG_FMR / 4] = 14;
++    bxcan_update_irq(s);
++}
++
++static void bxcan_realize(DeviceState *dev, Error **errp)
++{
++    Stm32BxCanState *s = STM32_BXCAN(dev);
++
++    if (s->canbus) {
++        s->bus_client.info = &bxcan_bus_client_info;
++        if (can_bus_insert_client(s->canbus, &s->bus_client) < 0) {
++            error_setg(errp, "failed to connect STM32 bxCAN to CAN bus");
++            return;
++        }
++    }
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    for (int i = 0; i < ARRAY_SIZE(s->irq); i++) {
++        sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq[i]);
++    }
++}
++
++static void bxcan_init(Object *obj)
++{
++    Stm32BxCanState *s = STM32_BXCAN(obj);
++    memory_region_init_io(&s->iomem, obj, &bxcan_ops, s,
++                          TYPE_STM32_BXCAN, 0x400);
++}
++
++static const Property bxcan_properties[] = {
++    DEFINE_PROP_LINK("canbus", Stm32BxCanState, canbus, TYPE_CAN_BUS,
++                     CanBusState *),
++};
++
++static void bxcan_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = bxcan_realize;
++    rc->phases.hold = bxcan_reset_hold;
++    device_class_set_props(dc, bxcan_properties);
++}
++
++static const TypeInfo bxcan_info = {
++    .name = TYPE_STM32_BXCAN,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32BxCanState),
++    .instance_init = bxcan_init,
++    .class_init = bxcan_class_init,
++};
++
++static void bxcan_register_types(void)
++{
++    type_register_static(&bxcan_info);
++}
++
++type_init(bxcan_register_types)
+diff --git a/hw/net/can/stm32_bxcan.h b/hw/net/can/stm32_bxcan.h
+new file mode 100644
+index 0000000..662529e
+--- /dev/null
++++ b/hw/net/can/stm32_bxcan.h
+@@ -0,0 +1,25 @@
++#ifndef HW_NET_CAN_STM32_BXCAN_H
++#define HW_NET_CAN_STM32_BXCAN_H
++
++#include "hw/core/sysbus.h"
++#include "net/can_emu.h"
++
++#define TYPE_STM32_BXCAN "stm32-bxcan"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32BxCanState, STM32_BXCAN)
++
++struct Stm32BxCanState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq[4];
++    CanBusState *canbus;
++    CanBusClientState bus_client;
++
++    uint32_t regs[0x400 / sizeof(uint32_t)];
++    qemu_can_frame rx_fifo[2][3];
++    uint8_t rx_filter_bank[2][3];
++    uint8_t rx_head[2];
++    uint8_t rx_count[2];
++};
++
++#endif
+diff --git a/hw/ssi/stm32f2xx_spi.c b/hw/ssi/stm32f2xx_spi.c
+index 871d573..7c0dbae 100644
+--- a/hw/ssi/stm32f2xx_spi.c
++++ b/hw/ssi/stm32f2xx_spi.c
+@@ -25,6 +25,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "hw/core/irq.h"
+ #include "hw/ssi/stm32f2xx_spi.h"
+ #include "migration/vmstate.h"
+ 
+@@ -40,19 +41,43 @@
+ 
+ #define DB_PRINT(fmt, args...) DB_PRINT_L(1, fmt, ## args)
+ 
++static void stm32f2xx_spi_update_irq(STM32F2XXSPIState *s)
++{
++    bool pending = ((s->spi_cr2 & (1U << 7)) && (s->spi_sr & (1U << 1))) ||
++                   ((s->spi_cr2 & (1U << 6)) && (s->spi_sr & (1U << 0))) ||
++                   ((s->spi_cr2 & (1U << 5)) && (s->spi_sr & 0x3c));
++
++    qemu_set_irq(s->irq, pending);
++}
++
++static void stm32f2xx_spi_update_cs(STM32F2XXSPIState *s)
++{
++    DeviceState *slave = ssi_get_cs(s->ssi, 0);
++    bool hard_output = !(s->spi_cr1 & (1U << 9)) &&
++                       (s->spi_cr2 & (1U << 2));
++    bool selected = hard_output && (s->spi_cr1 & STM_SPI_CR1_SPE);
++
++    if (slave) {
++        qemu_set_irq(qdev_get_gpio_in_named(slave, SSI_GPIO_CS, 0),
++                     !selected);
++    }
++}
++
+ static void stm32f2xx_spi_reset(DeviceState *dev)
+ {
+     STM32F2XXSPIState *s = STM32F2XX_SPI(dev);
+ 
+     s->spi_cr1 = 0x00000000;
+     s->spi_cr2 = 0x00000000;
+-    s->spi_sr = 0x0000000A;
++    s->spi_sr = STM_SPI_SR_TXE;
+     s->spi_dr = 0x0000000C;
+     s->spi_crcpr = 0x00000007;
+     s->spi_rxcrcr = 0x00000000;
+     s->spi_txcrcr = 0x00000000;
+     s->spi_i2scfgr = 0x00000000;
+     s->spi_i2spr = 0x00000002;
++    stm32f2xx_spi_update_irq(s);
++    stm32f2xx_spi_update_cs(s);
+ }
+ 
+ static void stm32f2xx_spi_transfer(STM32F2XXSPIState *s)
+@@ -61,6 +86,7 @@ static void stm32f2xx_spi_transfer(STM32F2XXSPIState *s)
+ 
+     s->spi_dr = ssi_transfer(s->ssi, s->spi_dr);
+     s->spi_sr |= STM_SPI_SR_RXNE;
++    stm32f2xx_spi_update_irq(s);
+ 
+     DB_PRINT("Data received: 0x%x\n", s->spi_dr);
+ }
+@@ -82,8 +108,8 @@ static uint64_t stm32f2xx_spi_read(void *opaque, hwaddr addr,
+     case STM_SPI_SR:
+         return s->spi_sr;
+     case STM_SPI_DR:
+-        stm32f2xx_spi_transfer(s);
+         s->spi_sr &= ~STM_SPI_SR_RXNE;
++        stm32f2xx_spi_update_irq(s);
+         return s->spi_dr;
+     case STM_SPI_CRCPR:
+         qemu_log_mask(LOG_UNIMP, "%s: CRC is not implemented, the registers " \
+@@ -124,11 +150,14 @@ static void stm32f2xx_spi_write(void *opaque, hwaddr addr,
+     switch (addr) {
+     case STM_SPI_CR1:
+         s->spi_cr1 = value;
++        stm32f2xx_spi_update_cs(s);
+         return;
+     case STM_SPI_CR2:
+         qemu_log_mask(LOG_UNIMP, "%s: " \
+                       "Interrupts and DMA are not implemented\n", __func__);
+         s->spi_cr2 = value;
++        stm32f2xx_spi_update_irq(s);
++        stm32f2xx_spi_update_cs(s);
+         return;
+     case STM_SPI_SR:
+         /* Read only register, except for clearing the CRCERR bit, which
+@@ -137,7 +166,10 @@ static void stm32f2xx_spi_write(void *opaque, hwaddr addr,
+         return;
+     case STM_SPI_DR:
+         s->spi_dr = value;
++        s->spi_sr &= ~STM_SPI_SR_TXE;
+         stm32f2xx_spi_transfer(s);
++        s->spi_sr |= STM_SPI_SR_TXE;
++        stm32f2xx_spi_update_irq(s);
+         return;
+     case STM_SPI_CRCPR:
+         qemu_log_mask(LOG_UNIMP, "%s: CRC is not implemented\n", __func__);
+diff --git a/include/hw/arm/stm32l4_adc.h b/include/hw/arm/stm32l4_adc.h
+new file mode 100644
+index 0000000..0aca661
+--- /dev/null
++++ b/include/hw/arm/stm32l4_adc.h
+@@ -0,0 +1,32 @@
++/*
++ * Minimal STM32L4 ADC1 model for analog sensor inputs.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_ARM_STM32L4_ADC_H
++#define HW_ARM_STM32L4_ADC_H
++
++#include "hw/core/sysbus.h"
++
++#define TYPE_STM32L4_ADC "stm32l4-adc"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32L4AdcState, STM32L4_ADC)
++
++struct Stm32L4AdcState {
++    SysBusDevice parent_obj;
++    MemoryRegion mmio;
++    uint32_t input_mv[19];
++    uint32_t isr;
++    uint32_t ier;
++    uint32_t cr;
++    uint32_t cfgr;
++    uint32_t smpr1;
++    uint32_t smpr2;
++    uint32_t sqr1;
++    uint32_t sqr2;
++    uint32_t sqr3;
++    uint32_t sqr4;
++    uint32_t dr;
++    qemu_irq irq;
++};
++
++#endif
+diff --git a/include/hw/arm/stm32l4_hcsr04.h b/include/hw/arm/stm32l4_hcsr04.h
+new file mode 100644
+index 0000000..0d3f4f4
+--- /dev/null
++++ b/include/hw/arm/stm32l4_hcsr04.h
+@@ -0,0 +1,25 @@
++/*
++ * GPIO-connected HC-SR04 ultrasonic distance sensor.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_ARM_STM32L4_HCSR04_H
++#define HW_ARM_STM32L4_HCSR04_H
++
++#include "hw/core/sysbus.h"
++
++#define TYPE_STM32L4_HCSR04 "stm32l4-hcsr04"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32L4HcSr04State, STM32L4_HCSR04)
++
++typedef struct Stm32L4HcSr04State {
++    SysBusDevice parent_obj;
++    qemu_irq echo;
++    QEMUTimer *echo_start_timer;
++    QEMUTimer *echo_end_timer;
++    uint32_t distance_mm;
++    int64_t trigger_start_ns;
++    bool trigger_high;
++    bool echo_high;
++} Stm32L4HcSr04State;
++
++#endif
+diff --git a/include/hw/arm/stm32l4_w1.h b/include/hw/arm/stm32l4_w1.h
+new file mode 100644
+index 0000000..e629b7f
+--- /dev/null
++++ b/include/hw/arm/stm32l4_w1.h
+@@ -0,0 +1,43 @@
++/*
++ * GPIO-attached 1-Wire bus with configurable DS18B20 devices.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef HW_ARM_STM32L4_W1_H
++#define HW_ARM_STM32L4_W1_H
++
++#include "hw/core/sysbus.h"
++
++#define TYPE_STM32L4_W1 "stm32l4-w1"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32L4W1State, STM32L4_W1)
++
++#define STM32L4_W1_MAX_DEVICES 8
++
++typedef struct Stm32L4W1Sensor {
++    uint64_t rom;
++    int32_t temperature_mc;
++} Stm32L4W1Sensor;
++
++typedef struct Stm32L4W1State {
++    SysBusDevice parent_obj;
++    qemu_irq pull_down;
++    QEMUTimer *release_timer;
++    Stm32L4W1Sensor sensors[STM32L4_W1_MAX_DEVICES];
++    uint8_t sensor_count;
++    uint8_t configured;
++    uint8_t phase;
++    uint8_t byte;
++    uint8_t bit;
++    uint8_t data[9];
++    uint8_t data_len;
++    uint8_t data_pos;
++    uint8_t search_bit;
++    uint8_t search_phase;
++    uint8_t candidates;
++    int64_t low_since_ns;
++    bool master_low;
++    bool read_slot;
++    bool selected;
++} Stm32L4W1State;
++
++#endif
+diff --git a/include/hw/arm/stm32l4x5_soc.h b/include/hw/arm/stm32l4x5_soc.h
+index 9c3d662..7d6f151 100644
+--- a/include/hw/arm/stm32l4x5_soc.h
++++ b/include/hw/arm/stm32l4x5_soc.h
+@@ -25,13 +25,19 @@
+ #define HW_ARM_STM32L4x5_SOC_H
+ 
+ #include "system/memory.h"
++#include "system/block-backend.h"
+ #include "hw/arm/armv7m.h"
++#include "hw/arm/stm32l4_adc.h"
++#include "hw/arm/stm32l4_w1.h"
++#include "hw/arm/stm32l4_hcsr04.h"
+ #include "hw/core/or-irq.h"
+ #include "hw/misc/stm32l4x5_syscfg.h"
+ #include "hw/misc/stm32l4x5_exti.h"
+ #include "hw/misc/stm32l4x5_rcc.h"
+ #include "hw/gpio/stm32l4x5_gpio.h"
+ #include "hw/char/stm32l4x5_usart.h"
++#include "hw/net/can/stm32_bxcan.h"
++#include "hw/ssi/stm32f2xx_spi.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_STM32L4X5_SOC "stm32l4x5-soc"
+@@ -58,17 +64,29 @@ struct Stm32l4x5SocState {
+     Stm32l4x5UsartBaseState usart[STM_NUM_USARTS];
+     Stm32l4x5UsartBaseState uart[STM_NUM_UARTS];
+     Stm32l4x5UsartBaseState lpuart;
++    Stm32BxCanState can1;
++    STM32F2XXSPIState spi1;
++    Stm32L4AdcState adc;
++    Stm32L4W1State w1;
++    Stm32L4HcSr04State hcsr04;
+ 
+     MemoryRegion sram1;
+     MemoryRegion sram2;
+     MemoryRegion flash;
+     MemoryRegion flash_alias;
++    CanBusState *canbus;
++    BlockBackend *spi_flash_backend;
++    uint32_t flash_boot_offset;
+ };
+ 
+ struct Stm32l4x5SocClass {
+     SysBusDeviceClass parent_class;
+ 
+     size_t flash_size;
++    size_t sram1_size;
++    size_t sram2_size;
+ };
+ 
++#define TYPE_STM32L431_SOC "stm32l431-soc"
++
+ #endif
+diff --git a/include/hw/gpio/stm32l4x5_gpio.h b/include/hw/gpio/stm32l4x5_gpio.h
+index 6219754..cd95d56 100644
+--- a/include/hw/gpio/stm32l4x5_gpio.h
++++ b/include/hw/gpio/stm32l4x5_gpio.h
+@@ -62,10 +62,13 @@ struct Stm32l4x5GpioState {
+      */
+     uint16_t disconnected_pins;
+     uint16_t pins_connected_high;
++    uint16_t onewire_pins_low;
++    uint16_t onewire_pins_connected;
+ 
+     char *name;
+     Clock *clk;
+     qemu_irq pin[GPIO_NUM_PINS];
++    qemu_irq drive[GPIO_NUM_PINS];
+ };
+ 
+ #endif
+diff --git a/include/hw/ssi/stm32f2xx_spi.h b/include/hw/ssi/stm32f2xx_spi.h
+index 26b0242..a9e6b63 100644
+--- a/include/hw/ssi/stm32f2xx_spi.h
++++ b/include/hw/ssi/stm32f2xx_spi.h
+@@ -43,6 +43,7 @@
+ #define STM_SPI_CR1_MSTR (1 << 2)
+ 
+ #define STM_SPI_SR_RXNE   1
++#define STM_SPI_SR_TXE    (1 << 1)
+ 
+ #define TYPE_STM32F2XX_SPI "stm32f2xx-spi"
+ OBJECT_DECLARE_SIMPLE_TYPE(STM32F2XXSPIState, STM32F2XX_SPI)
+diff --git a/net/can/can_udp.c b/net/can/can_udp.c
+new file mode 100644
+index 0000000..d9265cf
+--- /dev/null
++++ b/net/can/can_udp.c
+@@ -0,0 +1,253 @@
++/*
++ * UDP endpoint for QEMU's emulated CAN bus.
++ *
++ * Wire format is compatible with zephyr-native-linux-udp-can:
++ * LE u32 id, u8 DLC, u8 Zephyr flags, two reserved bytes, 64 data bytes.
++ *
++ * Copyright (C) 2026 Jaster-PRJ
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "qemu/sockets.h"
++#include "qemu/bitops.h"
++#include "qemu/bswap.h"
++#include "qapi/error.h"
++#include "net/can_host.h"
++#include "qom/object_interfaces.h"
++
++#define TYPE_CAN_HOST_UDP "can-host-udp"
++OBJECT_DECLARE_SIMPLE_TYPE(CanHostUDP, CAN_HOST_UDP)
++
++#define UDP_CAN_PACKET_SIZE 72
++#define UDP_CAN_IDE         BIT(0)
++#define UDP_CAN_RTR         BIT(1)
++#define QEMU_CAN_EFF_FLAG   0x80000000U
++#define QEMU_CAN_RTR_FLAG   0x40000000U
++
++struct CanHostUDP {
++    CanHostState parent;
++    char *host;
++    char *peer_port;
++    char *local_port;
++    int fd;
++    struct sockaddr_in peer;
++};
++
++static CanBusClientInfo udp_can_bus_info;
++
++static bool udp_can_receive(CanBusClientState *client)
++{
++    return true;
++}
++
++static ssize_t udp_can_bus_receive(CanBusClientState *client,
++                                  const qemu_can_frame *frames,
++                                  size_t frames_cnt)
++{
++    CanHostUDP *s = CAN_HOST_UDP(container_of(client, CanHostState,
++                                               bus_client));
++    uint8_t packet[UDP_CAN_PACKET_SIZE] = { 0 };
++
++    if (s->fd < 0 || frames_cnt != 1 || frames[0].can_dlc > 8 ||
++        (frames[0].flags & QEMU_CAN_FRMF_TYPE_FD)) {
++        return 0;
++    }
++    stl_le_p(packet, frames[0].can_id & 0x1fffffff);
++    packet[4] = frames[0].can_dlc;
++    if (frames[0].can_id & QEMU_CAN_EFF_FLAG) {
++        packet[5] |= UDP_CAN_IDE;
++    }
++    if (frames[0].can_id & QEMU_CAN_RTR_FLAG) {
++        packet[5] |= UDP_CAN_RTR;
++    }
++    memcpy(packet + 8, frames[0].data, frames[0].can_dlc);
++    if (sendto(s->fd, packet, sizeof(packet), 0,
++               (struct sockaddr *)&s->peer, sizeof(s->peer)) !=
++        sizeof(packet)) {
++        return -1;
++    }
++    return 1;
++}
++
++static void udp_can_read(void *opaque)
++{
++    CanHostUDP *s = opaque;
++    uint8_t packet[UDP_CAN_PACKET_SIZE];
++    qemu_can_frame frame = { 0 };
++    ssize_t len = recv(s->fd, packet, sizeof(packet), 0);
++
++    if (len != sizeof(packet) || packet[4] > 8) {
++        return;
++    }
++    frame.can_id = ldl_le_p(packet) & 0x1fffffff;
++    if (packet[5] & UDP_CAN_IDE) {
++        frame.can_id |= QEMU_CAN_EFF_FLAG;
++    }
++    if (packet[5] & UDP_CAN_RTR) {
++        frame.can_id |= QEMU_CAN_RTR_FLAG;
++    }
++    frame.can_dlc = packet[4];
++    memcpy(frame.data, packet + 8, frame.can_dlc);
++    can_bus_client_send(&CAN_HOST(s)->bus_client, &frame, 1);
++}
++
++static void udp_can_disconnect(CanHostState *host)
++{
++    CanHostUDP *s = CAN_HOST_UDP(host);
++
++    if (s->fd >= 0) {
++        qemu_set_fd_handler(s->fd, NULL, NULL, NULL);
++        close(s->fd);
++        s->fd = -1;
++    }
++}
++
++static bool parse_port(const char *text, uint16_t *port)
++{
++    char *end;
++    unsigned long value = strtoul(text, &end, 10);
++
++    if (!text[0] || *end || value == 0 || value > UINT16_MAX) {
++        return false;
++    }
++    *port = value;
++    return true;
++}
++
++static void udp_can_connect(CanHostState *host, Error **errp)
++{
++    CanHostUDP *s = CAN_HOST_UDP(host);
++    struct sockaddr_in local = { .sin_family = AF_INET };
++    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_DGRAM };
++    struct addrinfo *result = NULL;
++    uint16_t peer_port, local_port;
++    int ret;
++
++    CAN_HOST(host)->bus_client.info = &udp_can_bus_info;
++    if (!s->host || !parse_port(s->peer_port, &peer_port) ||
++        !parse_port(s->local_port, &local_port)) {
++        error_setg(errp, "can-host-udp requires host, port and local-port");
++        return;
++    }
++    ret = getaddrinfo(s->host, NULL, &hints, &result);
++    if (ret != 0) {
++        error_setg(errp, "cannot resolve CAN UDP host '%s': %s",
++                   s->host, gai_strerror(ret));
++        return;
++    }
++    s->peer = *(struct sockaddr_in *)result->ai_addr;
++    freeaddrinfo(result);
++    s->peer.sin_port = htons(peer_port);
++
++    s->fd = qemu_socket(AF_INET, SOCK_DGRAM, 0);
++    if (s->fd < 0) {
++        error_setg_errno(errp, errno, "cannot create CAN UDP socket");
++        return;
++    }
++    local.sin_addr.s_addr = htonl(INADDR_ANY);
++    local.sin_port = htons(local_port);
++    if (bind(s->fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
++        error_setg_errno(errp, errno, "cannot bind CAN UDP socket");
++        udp_can_disconnect(host);
++        return;
++    }
++    if (!qemu_set_blocking(s->fd, false, errp)) {
++        udp_can_disconnect(host);
++        return;
++    }
++    qemu_set_fd_handler(s->fd, udp_can_read, NULL, s);
++}
++
++static CanBusClientInfo udp_can_bus_info = {
++    .can_receive = udp_can_receive,
++    .receive = udp_can_bus_receive,
++};
++
++static void udp_can_set_string(Object *obj, const char *value,
++                               const char *property)
++{
++    CanHostUDP *s = CAN_HOST_UDP(obj);
++    char **target = !strcmp(property, "host") ? &s->host :
++                    !strcmp(property, "port") ? &s->peer_port :
++                    &s->local_port;
++
++    g_free(*target);
++    *target = g_strdup(value);
++}
++
++static void udp_can_set_host(Object *obj, const char *value, Error **errp)
++{
++    udp_can_set_string(obj, value, "host");
++}
++
++static char *udp_can_get_host(Object *obj, Error **errp)
++{
++    return g_strdup(CAN_HOST_UDP(obj)->host);
++}
++
++static void udp_can_set_port(Object *obj, const char *value, Error **errp)
++{
++    udp_can_set_string(obj, value, "port");
++}
++
++static char *udp_can_get_port(Object *obj, Error **errp)
++{
++    return g_strdup(CAN_HOST_UDP(obj)->peer_port);
++}
++
++static void udp_can_set_local_port(Object *obj, const char *value,
++                                   Error **errp)
++{
++    udp_can_set_string(obj, value, "local-port");
++}
++
++static char *udp_can_get_local_port(Object *obj, Error **errp)
++{
++    return g_strdup(CAN_HOST_UDP(obj)->local_port);
++}
++
++static void udp_can_init(Object *obj)
++{
++    CAN_HOST_UDP(obj)->fd = -1;
++}
++
++static void udp_can_class_init(ObjectClass *klass, const void *data)
++{
++    CanHostClass *hc = CAN_HOST_CLASS(klass);
++
++    object_class_property_add_str(klass, "host", udp_can_get_host,
++                                  udp_can_set_host);
++    object_class_property_add_str(klass, "port", udp_can_get_port,
++                                  udp_can_set_port);
++    object_class_property_add_str(klass, "local-port", udp_can_get_local_port,
++                                  udp_can_set_local_port);
++    hc->connect = udp_can_connect;
++    hc->disconnect = udp_can_disconnect;
++}
++
++static void udp_can_finalize(Object *obj)
++{
++    CanHostUDP *s = CAN_HOST_UDP(obj);
++
++    g_free(s->host);
++    g_free(s->peer_port);
++    g_free(s->local_port);
++}
++
++static const TypeInfo udp_can_info = {
++    .name = TYPE_CAN_HOST_UDP,
++    .parent = TYPE_CAN_HOST,
++    .instance_size = sizeof(CanHostUDP),
++    .instance_init = udp_can_init,
++    .instance_finalize = udp_can_finalize,
++    .class_init = udp_can_class_init,
++};
++
++static void udp_can_register_types(void)
++{
++    type_register_static(&udp_can_info);
++}
++
++type_init(udp_can_register_types)
+diff --git a/net/can/meson.build b/net/can/meson.build
+index af3b279..9183034 100644
+--- a/net/can/meson.build
++++ b/net/can/meson.build
+@@ -1,5 +1,6 @@
+ can_ss = ss.source_set()
+ can_ss.add(files('can_core.c', 'can_host.c'))
++can_ss.add(files('can_udp.c'))
+ if host_os == 'linux'
+   can_ss.add(files('can_socketcan.c'))
+ endif
+diff --git a/qapi/qom.json b/qapi/qom.json
+index c55776a..c31436d 100644
+--- a/qapi/qom.json
++++ b/qapi/qom.json
+@@ -273,6 +273,24 @@
+             'canbus': 'str' },
+   'if': 'CONFIG_LINUX' }
+ 
++##
++# @CanHostUdpProperties:
++#
++# Properties for the can-host-udp endpoint.
++#
++# @host: destination IPv4 address or hostname
++# @port: destination UDP port
++# @local-port: local UDP port to listen on
++# @canbus: object ID of the emulated CAN bus
++#
++# Since: 11.1
++##
++{ 'struct': 'CanHostUdpProperties',
++  'data': { 'host': 'str',
++            'port': 'str',
++            'local-port': 'str',
++            'canbus': 'str' } }
++
+ ##
+ # @ColoCompareProperties:
+ #
+@@ -1265,6 +1283,7 @@
+     'authz-pam',
+     'authz-simple',
+     'can-bus',
++    'can-host-udp',
+     { 'name': 'can-host-socketcan',
+       'if': 'CONFIG_LINUX' },
+     'colo-compare',
+@@ -1347,6 +1366,7 @@
+       'authz-simple':               'AuthZSimpleProperties',
+       'can-host-socketcan':         { 'type': 'CanHostSocketcanProperties',
+                                       'if': 'CONFIG_LINUX' },
++      'can-host-udp':               'CanHostUdpProperties',
+       'colo-compare':               'ColoCompareProperties',
+       'cryptodev-backend':          'CryptodevBackendProperties',
+       'cryptodev-backend-builtin':  'CryptodevBackendProperties',

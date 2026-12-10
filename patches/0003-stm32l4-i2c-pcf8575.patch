@@ -1,0 +1,620 @@
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 09ce3c1..4e6f6be 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -19,6 +19,7 @@ arm_common_ss.add(when: 'CONFIG_ZYNQ', if_true: files('xilinx_zynq.c'))
+ arm_common_ss.add(when: 'CONFIG_SABRELITE', if_true: files('sabrelite.c'))
+ 
+ arm_common_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m.c'))
++arm_common_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('stm32l4_i2c.c'))
+ arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP', if_true: files('omap1.c'))
+diff --git a/hw/arm/stm32l4_i2c.c b/hw/arm/stm32l4_i2c.c
+new file mode 100644
+index 0000000..d89ee1d
+--- /dev/null
++++ b/hw/arm/stm32l4_i2c.c
+@@ -0,0 +1,326 @@
++/*
++ * STM32L4 I2C controller model.
++ *
++ * Copyright (C) 2026 Jaster-PRJ
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/arm/stm32l4_i2c.h"
++#include "hw/core/irq.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define I2C_CR1_PE             (1U << 0)
++#define I2C_CR1_TXIE           (1U << 1)
++#define I2C_CR1_RXIE           (1U << 2)
++#define I2C_CR1_ADDRIE         (1U << 3)
++#define I2C_CR1_NACKIE         (1U << 4)
++#define I2C_CR1_STOPIE         (1U << 5)
++#define I2C_CR1_TCIE           (1U << 6)
++#define I2C_CR1_ERRIE          (1U << 7)
++
++#define I2C_CR2_SADD_MASK      0x3ffU
++#define I2C_CR2_RD_WRN         (1U << 10)
++#define I2C_CR2_START          (1U << 13)
++#define I2C_CR2_STOP           (1U << 14)
++#define I2C_CR2_NBYTES_SHIFT   16
++#define I2C_CR2_NBYTES_MASK    (0xffU << I2C_CR2_NBYTES_SHIFT)
++#define I2C_CR2_RELOAD          (1U << 24)
++#define I2C_CR2_AUTOEND         (1U << 25)
++
++#define I2C_ISR_TXE            (1U << 0)
++#define I2C_ISR_TXIS           (1U << 1)
++#define I2C_ISR_RXNE           (1U << 2)
++#define I2C_ISR_NACKF          (1U << 4)
++#define I2C_ISR_STOPF          (1U << 5)
++#define I2C_ISR_TC             (1U << 6)
++#define I2C_ISR_TCR            (1U << 7)
++#define I2C_ISR_BERR           (1U << 8)
++#define I2C_ISR_ARLO           (1U << 9)
++#define I2C_ISR_OVR            (1U << 10)
++#define I2C_ISR_BUSY           (1U << 15)
++
++#define I2C_ICR_NACKCF         I2C_ISR_NACKF
++#define I2C_ICR_STOPCF         I2C_ISR_STOPF
++#define I2C_ICR_BERRCF         I2C_ISR_BERR
++#define I2C_ICR_ARLOCF         I2C_ISR_ARLO
++#define I2C_ICR_OVRCF          I2C_ISR_OVR
++#define I2C_ICR_ALL            (I2C_ICR_NACKCF | I2C_ICR_STOPCF | \
++                                I2C_ICR_BERRCF | I2C_ICR_ARLOCF | \
++                                I2C_ICR_OVRCF)
++
++static void stm32l4_i2c_update_irq(Stm32l4I2CState *s)
++{
++    uint32_t event = 0;
++    uint32_t error = 0;
++
++    if ((s->cr1 & I2C_CR1_TXIE) != 0) {
++        event |= I2C_ISR_TXIS;
++    }
++    if ((s->cr1 & I2C_CR1_RXIE) != 0) {
++        event |= I2C_ISR_RXNE;
++    }
++    if ((s->cr1 & I2C_CR1_STOPIE) != 0) {
++        event |= I2C_ISR_STOPF;
++    }
++    if ((s->cr1 & I2C_CR1_TCIE) != 0) {
++        event |= I2C_ISR_TC | I2C_ISR_TCR;
++    }
++    if ((s->cr1 & (I2C_CR1_ERRIE | I2C_CR1_NACKIE)) != 0) {
++        error |= I2C_ISR_NACKF | I2C_ISR_BERR | I2C_ISR_ARLO |
++                 I2C_ISR_OVR;
++    }
++
++    qemu_set_irq(s->irq_event, (s->isr & event) != 0);
++    qemu_set_irq(s->irq_error, (s->isr & error) != 0);
++}
++
++static uint32_t stm32l4_i2c_nbytes(Stm32l4I2CState *s)
++{
++    return (s->cr2 & I2C_CR2_NBYTES_MASK) >> I2C_CR2_NBYTES_SHIFT;
++}
++
++static void stm32l4_i2c_transfer_next(Stm32l4I2CState *s)
++{
++    s->isr &= ~(I2C_ISR_TXIS | I2C_ISR_RXNE | I2C_ISR_TXE);
++    if (s->remaining == 0) {
++        if ((s->cr2 & I2C_CR2_RELOAD) != 0) {
++            s->isr |= I2C_ISR_TCR;
++        } else if ((s->cr2 & I2C_CR2_AUTOEND) != 0) {
++            i2c_end_transfer(s->bus);
++            s->active = false;
++            s->isr &= ~I2C_ISR_BUSY;
++            s->isr |= I2C_ISR_STOPF;
++        } else {
++            s->isr |= I2C_ISR_TC;
++        }
++    } else if (s->receiving) {
++        s->rxdr = i2c_recv(s->bus);
++        s->isr |= I2C_ISR_RXNE;
++    } else {
++        s->isr |= I2C_ISR_TXIS | I2C_ISR_TXE;
++    }
++
++    stm32l4_i2c_update_irq(s);
++}
++
++static void stm32l4_i2c_start(Stm32l4I2CState *s)
++{
++    uint8_t address = (s->cr2 & I2C_CR2_SADD_MASK) >> 1;
++    int ret;
++
++    if ((s->cr1 & I2C_CR1_PE) == 0) {
++        return;
++    }
++
++    s->isr &= ~(I2C_ISR_NACKF | I2C_ISR_STOPF | I2C_ISR_TC |
++                I2C_ISR_TCR | I2C_ISR_TXIS | I2C_ISR_RXNE);
++
++    s->receiving = (s->cr2 & I2C_CR2_RD_WRN) != 0;
++    s->remaining = stm32l4_i2c_nbytes(s);
++    ret = i2c_start_transfer(s->bus, address, s->receiving);
++    s->cr2 &= ~I2C_CR2_START;
++
++    if (ret != 0) {
++        s->active = false;
++        s->isr &= ~I2C_ISR_BUSY;
++        s->isr |= I2C_ISR_NACKF | I2C_ISR_STOPF;
++        stm32l4_i2c_update_irq(s);
++        return;
++    }
++
++    s->active = true;
++    s->isr |= I2C_ISR_BUSY;
++    stm32l4_i2c_transfer_next(s);
++}
++
++static uint64_t stm32l4_i2c_read(void *opaque, hwaddr offset,
++                                 unsigned size)
++{
++    Stm32l4I2CState *s = opaque;
++    uint32_t value = 0;
++
++    if (size != 4) {
++        return 0;
++    }
++
++    switch (offset) {
++    case 0x00:
++        value = s->cr1;
++        break;
++    case 0x04:
++        value = s->cr2;
++        break;
++    case 0x08:
++        value = s->oar1;
++        break;
++    case 0x0c:
++        value = s->oar2;
++        break;
++    case 0x10:
++        value = s->timingr;
++        break;
++    case 0x14:
++        value = s->timeoutr;
++        break;
++    case 0x18:
++        value = s->isr;
++        break;
++    case 0x20:
++        value = s->pecr;
++        break;
++    case 0x24:
++        value = s->rxdr;
++        s->isr &= ~I2C_ISR_RXNE;
++        if (s->active && s->receiving) {
++            if (s->remaining != 0) {
++                s->remaining--;
++            }
++            stm32l4_i2c_transfer_next(s);
++        }
++        break;
++    case 0x28:
++        value = s->txdr;
++        break;
++    default:
++        break;
++    }
++
++    return value;
++}
++
++static void stm32l4_i2c_write(void *opaque, hwaddr offset, uint64_t value,
++                              unsigned size)
++{
++    Stm32l4I2CState *s = opaque;
++    uint8_t byte = value;
++    int ret;
++
++    if (size != 4) {
++        return;
++    }
++
++    switch (offset) {
++    case 0x00:
++        s->cr1 = value;
++        break;
++    case 0x04:
++        s->cr2 = value;
++        if ((s->cr2 & I2C_CR2_START) != 0) {
++            stm32l4_i2c_start(s);
++        } else if ((s->cr2 & I2C_CR2_STOP) != 0 && s->active) {
++            i2c_end_transfer(s->bus);
++            s->active = false;
++            s->isr &= ~(I2C_ISR_BUSY | I2C_ISR_TC | I2C_ISR_TCR);
++            s->isr |= I2C_ISR_STOPF;
++            s->cr2 &= ~I2C_CR2_STOP;
++        } else if (s->active && (s->isr & I2C_ISR_TCR) != 0) {
++            s->isr &= ~I2C_ISR_TCR;
++            s->remaining = stm32l4_i2c_nbytes(s);
++            stm32l4_i2c_transfer_next(s);
++        }
++        break;
++    case 0x08:
++        s->oar1 = value;
++        break;
++    case 0x0c:
++        s->oar2 = value;
++        break;
++    case 0x10:
++        s->timingr = value;
++        break;
++    case 0x14:
++        s->timeoutr = value;
++        break;
++    case 0x1c:
++        s->isr &= ~(value & I2C_ICR_ALL);
++        break;
++    case 0x28:
++        s->txdr = byte;
++        s->isr &= ~I2C_ISR_TXIS;
++        if (s->active && !s->receiving) {
++            ret = i2c_send(s->bus, byte);
++            if (ret != 0) {
++                i2c_end_transfer(s->bus);
++                s->active = false;
++                s->isr &= ~I2C_ISR_BUSY;
++                s->isr |= I2C_ISR_NACKF | I2C_ISR_STOPF;
++            } else if (s->remaining != 0) {
++                s->remaining--;
++            }
++            if (s->active) {
++                stm32l4_i2c_transfer_next(s);
++            }
++        }
++        break;
++    default:
++        break;
++    }
++
++    stm32l4_i2c_update_irq(s);
++}
++
++static const MemoryRegionOps stm32l4_i2c_ops = {
++    .read = stm32l4_i2c_read,
++    .write = stm32l4_i2c_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void stm32l4_i2c_reset(DeviceState *dev)
++{
++    Stm32l4I2CState *s = STM32L4_I2C(dev);
++
++    s->cr1 = 0;
++    s->cr2 = 0;
++    s->oar1 = 0;
++    s->oar2 = 0;
++    s->timingr = 0;
++    s->timeoutr = 0;
++    s->isr = I2C_ISR_TXE;
++    s->pecr = 0;
++    s->rxdr = 0;
++    s->txdr = 0;
++    s->remaining = 0;
++    s->receiving = false;
++    s->active = false;
++    stm32l4_i2c_update_irq(s);
++}
++
++static void stm32l4_i2c_init(Object *obj)
++{
++    Stm32l4I2CState *s = STM32L4_I2C(obj);
++
++    memory_region_init_io(&s->mmio, obj, &stm32l4_i2c_ops, s,
++                          "stm32l4-i2c", 0x400);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_event);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_error);
++    s->bus = i2c_init_bus(DEVICE(obj), "i2c");
++}
++
++static void stm32l4_i2c_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, stm32l4_i2c_reset);
++}
++
++static const TypeInfo stm32l4_i2c_type = {
++    .name = TYPE_STM32L4_I2C,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Stm32l4I2CState),
++    .instance_init = stm32l4_i2c_init,
++    .class_init = stm32l4_i2c_class_init,
++};
++
++static void stm32l4_i2c_register_types(void)
++{
++    type_register_static(&stm32l4_i2c_type);
++}
++
++type_init(stm32l4_i2c_register_types)
+diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
+index 46b6d5f..67d06d5 100644
+--- a/hw/arm/stm32l4x5_soc.c
++++ b/hw/arm/stm32l4x5_soc.c
+@@ -29,6 +29,7 @@
+ #include "system/system.h"
+ #include "hw/core/or-irq.h"
+ #include "hw/arm/stm32l4x5_soc.h"
++#include "monitor/qdev.h"
+ #include "hw/char/stm32l4x5_usart.h"
+ #include "hw/gpio/stm32l4x5_gpio.h"
+ #include "hw/core/qdev-clock.h"
+@@ -201,6 +202,7 @@ static void stm32l4x5_soc_initfn(Object *obj)
+     object_initialize_child(obj, "adc1", &s->adc, TYPE_STM32L4_ADC);
+     object_initialize_child(obj, "w1", &s->w1, TYPE_STM32L4_W1);
+     object_initialize_child(obj, "hcsr04", &s->hcsr04, TYPE_STM32L4_HCSR04);
++    object_initialize_child(obj, "i2c1", &s->i2c1, TYPE_STM32L4_I2C);
+ }
+ 
+ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -442,7 +444,17 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+     create_unimplemented_device("SPI2",      0x40003800, 0x400);
+     create_unimplemented_device("SPI3",      0x40003C00, 0x400);
+     /* RESERVED:    0x40004000, 0x400 */
+-    create_unimplemented_device("I2C1",      0x40005400, 0x400);
++    dev = DEVICE(&s->i2c1);
++    busdev = SYS_BUS_DEVICE(dev);
++    if (!sysbus_realize(busdev, errp)) {
++        return;
++    }
++    sysbus_mmio_map(busdev, 0, 0x40005400);
++    sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(DEVICE(&s->armv7m), 31));
++    sysbus_connect_irq(busdev, 1, qdev_get_gpio_in(DEVICE(&s->armv7m), 32));
++    I2CSlave *pcf8575 = i2c_slave_new("pcf8575", 0x27);
++    qdev_set_id(DEVICE(pcf8575), g_strdup("pcf8575"), &error_fatal);
++    i2c_slave_realize_and_unref(pcf8575, s->i2c1.bus, &error_fatal);
+     create_unimplemented_device("I2C2",      0x40005800, 0x400);
+     create_unimplemented_device("I2C3",      0x40005C00, 0x400);
+     /* bxCAN controller (Zephyr's STM32 bxCAN driver). */
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index 6a67ee9..746a6eb 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -1,4 +1,5 @@
+ system_ss.add(when: 'CONFIG_GPIO_KEY', if_true: files('gpio_key.c'))
++system_ss.add(when: 'CONFIG_STM32L4X5_SOC', if_true: files('pcf8575.c'))
+ system_ss.add(when: 'CONFIG_GPIO_MPC8XXX', if_true: files('mpc8xxx.c'))
+ system_ss.add(when: 'CONFIG_GPIO_PWR', if_true: files('gpio_pwr.c'))
+ system_ss.add(when: 'CONFIG_PCA9552', if_true: files('pca9552.c'))
+diff --git a/hw/gpio/pcf8575.c b/hw/gpio/pcf8575.c
+new file mode 100644
+index 0000000..d9d14a8
+--- /dev/null
++++ b/hw/gpio/pcf8575.c
+@@ -0,0 +1,157 @@
++/*
++ * NXP PCF8575 16-port I2C GPIO expander.
++ *
++ * Copyright (C) 2026 Jaster-PRJ
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "qapi/visitor.h"
++#include "qom/object.h"
++
++#define TYPE_PCF8575 "pcf8575"
++OBJECT_DECLARE_SIMPLE_TYPE(PCF8575State, PCF8575)
++
++struct PCF8575State {
++    I2CSlave parent_obj;
++    uint16_t input_state;
++    uint16_t output_latch;
++    uint16_t write_buffer;
++    uint8_t write_count;
++    uint8_t read_index;
++};
++
++static uint16_t pcf8575_pin_state(PCF8575State *s)
++{
++    return s->input_state & s->output_latch;
++}
++
++static void pcf8575_set_input_state(Object *obj, Visitor *v,
++                                    const char *name, void *opaque,
++                                    Error **errp)
++{
++    PCF8575State *s = PCF8575(obj);
++    uint16_t value;
++
++    if (!visit_type_uint16(v, name, &value, errp)) {
++        return;
++    }
++    s->input_state = value;
++}
++
++static int pcf8575_event(I2CSlave *i2c, enum i2c_event event)
++{
++    PCF8575State *s = PCF8575(i2c);
++
++    switch (event) {
++    case I2C_START_SEND:
++    case I2C_START_SEND_ASYNC:
++        s->write_buffer = 0;
++        s->write_count = 0;
++        break;
++    case I2C_START_RECV:
++        s->read_index = 0;
++        break;
++    case I2C_FINISH:
++        if (s->write_count == 2) {
++            s->output_latch = s->write_buffer;
++        }
++        break;
++    case I2C_NACK:
++        break;
++    }
++
++    return 0;
++}
++
++static int pcf8575_send(I2CSlave *i2c, uint8_t data)
++{
++    PCF8575State *s = PCF8575(i2c);
++
++    if (s->write_count == 0) {
++        s->write_buffer = data;
++        s->write_count = 1;
++    } else {
++        s->write_buffer = (s->write_buffer & 0x00ffU) |
++                          ((uint16_t)data << 8);
++        s->write_count = 2;
++        s->output_latch = s->write_buffer;
++    }
++
++    return 0;
++}
++
++static uint8_t pcf8575_recv(I2CSlave *i2c)
++{
++    PCF8575State *s = PCF8575(i2c);
++    uint16_t pins = pcf8575_pin_state(s);
++    uint8_t value = (s->read_index == 0) ?
++                    (uint8_t)pins : (uint8_t)(pins >> 8);
++
++    s->read_index = (s->read_index + 1U) & 1U;
++    return value;
++}
++
++static void pcf8575_reset(DeviceState *dev)
++{
++    PCF8575State *s = PCF8575(dev);
++
++    s->input_state = 0xffffU;
++    s->output_latch = 0xffffU;
++    s->write_buffer = 0;
++    s->write_count = 0;
++    s->read_index = 0;
++}
++
++static const VMStateDescription vmstate_pcf8575 = {
++    .name = "pcf8575",
++    .version_id = 0,
++    .minimum_version_id = 0,
++    .fields = (VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, PCF8575State),
++        VMSTATE_UINT16(input_state, PCF8575State),
++        VMSTATE_UINT16(output_latch, PCF8575State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void pcf8575_init(Object *obj)
++{
++    PCF8575State *s = PCF8575(obj);
++
++    object_property_add(obj, "input-state", "uint16",
++                        NULL, pcf8575_set_input_state, NULL, NULL);
++    object_property_add_uint16_ptr(obj, "output-latch", &s->output_latch,
++                                   OBJ_PROP_FLAG_READ);
++}
++
++static void pcf8575_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    k->event = pcf8575_event;
++    k->send = pcf8575_send;
++    k->recv = pcf8575_recv;
++    device_class_set_legacy_reset(dc, pcf8575_reset);
++    dc->vmsd = &vmstate_pcf8575;
++}
++
++static const TypeInfo pcf8575_type = {
++    .name = TYPE_PCF8575,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(PCF8575State),
++    .instance_init = pcf8575_init,
++    .class_init = pcf8575_class_init,
++};
++
++static void pcf8575_register_types(void)
++{
++    type_register_static(&pcf8575_type);
++}
++
++type_init(pcf8575_register_types)
+diff --git a/include/hw/arm/stm32l4_i2c.h b/include/hw/arm/stm32l4_i2c.h
+new file mode 100644
+index 0000000..ccbd247
+--- /dev/null
++++ b/include/hw/arm/stm32l4_i2c.h
+@@ -0,0 +1,38 @@
++/*
++ * STM32L4 I2C controller model.
++ *
++ * Copyright (C) 2026 Jaster-PRJ
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_STM32L4_I2C_H
++#define HW_ARM_STM32L4_I2C_H
++
++#include "hw/core/sysbus.h"
++#include "hw/i2c/i2c.h"
++
++#define TYPE_STM32L4_I2C "stm32l4-i2c"
++OBJECT_DECLARE_SIMPLE_TYPE(Stm32l4I2CState, STM32L4_I2C)
++
++struct Stm32l4I2CState {
++    SysBusDevice parent_obj;
++    MemoryRegion mmio;
++    I2CBus *bus;
++    qemu_irq irq_event;
++    qemu_irq irq_error;
++    uint32_t cr1;
++    uint32_t cr2;
++    uint32_t oar1;
++    uint32_t oar2;
++    uint32_t timingr;
++    uint32_t timeoutr;
++    uint32_t isr;
++    uint32_t pecr;
++    uint8_t rxdr;
++    uint8_t txdr;
++    uint32_t remaining;
++    bool receiving;
++    bool active;
++};
++
++#endif
+diff --git a/include/hw/arm/stm32l4x5_soc.h b/include/hw/arm/stm32l4x5_soc.h
+index 7d6f151..0331de9 100644
+--- a/include/hw/arm/stm32l4x5_soc.h
++++ b/include/hw/arm/stm32l4x5_soc.h
+@@ -30,6 +30,7 @@
+ #include "hw/arm/stm32l4_adc.h"
+ #include "hw/arm/stm32l4_w1.h"
+ #include "hw/arm/stm32l4_hcsr04.h"
++#include "hw/arm/stm32l4_i2c.h"
+ #include "hw/core/or-irq.h"
+ #include "hw/misc/stm32l4x5_syscfg.h"
+ #include "hw/misc/stm32l4x5_exti.h"
+@@ -69,6 +70,7 @@ struct Stm32l4x5SocState {
+     Stm32L4AdcState adc;
+     Stm32L4W1State w1;
+     Stm32L4HcSr04State hcsr04;
++    Stm32l4I2CState i2c1;
+ 
+     MemoryRegion sram1;
+     MemoryRegion sram2;
