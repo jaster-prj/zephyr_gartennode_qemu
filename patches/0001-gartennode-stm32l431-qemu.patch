@@ -1385,7 +1385,7 @@ new file mode 100644
 index 0000000..804b932
 --- /dev/null
 +++ b/hw/net/can/stm32_bxcan.c
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,422 @@
 +/*
 + * Minimal STM32 bxCAN controller model for STM32L4xx.
 + *
@@ -1546,17 +1546,20 @@ index 0000000..804b932
 +                ((frame->can_id & QEMU_CAN_EFF_MASK) >> 13) :
 +                ((frame->can_id & QEMU_CAN_SFF_MASK) << 5);
 +
-+            for (int slot = 0; slot < 4; slot++) {
-+                uint16_t f = slots[slot];
-+                if (list & BIT(bank)) {
-+                    if (candidate == f) {
++            if (list & BIT(bank)) {
++                for (int slot = 0; slot < 4; slot++) {
++                    if (candidate == slots[slot]) {
 +                        *bank_out = bank;
 +                        return true;
 +                    }
-+                } else {
-+                    /* 16-bit list format pairs ID and mask by half-bank. */
-+                    uint16_t mask = slots[(slot & 2) + ((slot + 1) & 1)];
-+                    uint16_t fid = slots[slot & 2];
++                }
++            } else {
++                /* Each 32-bit register contains a 16-bit ID/mask pair. */
++                for (int filter = 0; filter < 2; filter++) {
++                    uint32_t reg = filter == 0 ? fr1 : fr2;
++                    uint16_t fid = reg & 0xffff;
++                    uint16_t mask = reg >> 16;
++
 +                    if ((candidate & mask) == (fid & mask)) {
 +                        *bank_out = bank;
 +                        return true;
