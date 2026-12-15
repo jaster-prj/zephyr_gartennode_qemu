@@ -26,7 +26,7 @@ new file mode 100644
 index 0000000..f3d378f
 --- /dev/null
 +++ b/hw/arm/gartennode.c
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,151 @@
 +/*
 + * GartenNode machine with STM32L431KC.
 + *
@@ -52,6 +52,7 @@ index 0000000..f3d378f
 +    MachineState parent_obj;
 +    CanBusState *canbus;
 +    uint32_t boot_vector_offset;
++    uint32_t w1_gpio_pin;
 +};
 +
 +static void gartennode_get_boot_vector_offset(Object *obj, Visitor *v,
@@ -77,10 +78,41 @@ index 0000000..f3d378f
 +    s->boot_vector_offset = value;
 +}
 +
++static void gartennode_get_w1_gpio_pin(Object *obj, Visitor *v,
++                                         const char *name, void *opaque,
++                                         Error **errp)
++{
++    GartenNodeState *s = GARTENNODE(obj);
++    uint32_t value = s->w1_gpio_pin;
++
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void gartennode_set_w1_gpio_pin(Object *obj, Visitor *v,
++                                         const char *name, void *opaque,
++                                         Error **errp)
++{
++    GartenNodeState *s = GARTENNODE(obj);
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (value != 5 && value != 6) {
++        error_setg(errp, "1-Wire GPIO pin must be 5 or 6");
++        return;
++    }
++    s->w1_gpio_pin = value;
++}
++
 +static void gartennode_init(MachineState *machine)
 +{
 +    GartenNodeState *s = GARTENNODE(machine);
 +    DeviceState *soc = qdev_new(TYPE_STM32L431_SOC);
++
++    if (!s->w1_gpio_pin) {
++        s->w1_gpio_pin = 5;
++    }
 +    const Stm32l4x5SocClass *sc = STM32L4X5_SOC_GET_CLASS(soc);
 +
 +    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
@@ -97,6 +129,7 @@ index 0000000..f3d378f
 +        }
 +    }
 +    qdev_prop_set_uint32(soc, "flash-boot-offset", s->boot_vector_offset);
++    qdev_prop_set_uint32(soc, "w1-gpio-pin", s->w1_gpio_pin);
 +    sysbus_realize_and_unref(SYS_BUS_DEVICE(soc), &error_fatal);
 +    qdev_prop_set_uint32(DEVICE(STM32L4X5_SOC(soc)->armv7m.cpu),
 +                         "init-nsvtor", 0x08000000 + s->boot_vector_offset);
@@ -122,6 +155,9 @@ index 0000000..f3d378f
 +                              gartennode_get_boot_vector_offset,
 +                              gartennode_set_boot_vector_offset,
 +                              NULL, NULL);
++    object_class_property_add(oc, "w1-gpio-pin", "uint32",
++                              gartennode_get_w1_gpio_pin,
++                              gartennode_set_w1_gpio_pin, NULL, NULL);
 +    mc->desc = "GartenNode STM32L431KC";
 +    mc->init = gartennode_init;
 +    mc->valid_cpu_types = valid_cpu_types;
@@ -1077,14 +1113,19 @@ index 39b8cdf..46b6d5f 100644
  
      object_initialize_child(OBJECT(dev_soc), "armv7m", &s->armv7m, TYPE_ARMV7M);
      armv7m = DEVICE(&s->armv7m);
-@@ -234,6 +288,21 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -234,6 +288,26 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
          sysbus_mmio_map(busdev, 0, stm32l4x5_gpio_cfg[i].addr);
      }
  
-+    qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "drive", 5,
++    if (s->w1_gpio_pin != 5 && s->w1_gpio_pin != 6) {
++        error_setg(errp, "1-Wire GPIO pin must be PA5 or PA6");
++        return;
++    }
++    qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "drive", s->w1_gpio_pin,
 +        qdev_get_gpio_in_named(DEVICE(&s->w1), "master-drive", 0));
 +    qdev_connect_gpio_out_named(DEVICE(&s->w1), "pull-down", 0,
-+        qdev_get_gpio_in_named(DEVICE(&s->gpio[0]), "onewire-drive", 5));
++        qdev_get_gpio_in_named(DEVICE(&s->gpio[0]), "onewire-drive",
++                               s->w1_gpio_pin));
 +    if (!sysbus_realize(SYS_BUS_DEVICE(&s->w1), errp)) {
 +        return;
 +    }
@@ -1389,7 +1430,7 @@ new file mode 100644
 index 0000000..804b932
 --- /dev/null
 +++ b/hw/net/can/stm32_bxcan.c
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,440 @@
 +/*
 + * Minimal STM32 bxCAN controller model for STM32L4xx.
 + *
@@ -2105,7 +2146,7 @@ index 9c3d662..7d6f151 100644
  #include "qom/object.h"
  
  #define TYPE_STM32L4X5_SOC "stm32l4x5-soc"
-@@ -58,17 +64,29 @@ struct Stm32l4x5SocState {
+@@ -58,17 +64,30 @@ struct Stm32l4x5SocState {
      Stm32l4x5UsartBaseState usart[STM_NUM_USARTS];
      Stm32l4x5UsartBaseState uart[STM_NUM_UARTS];
      Stm32l4x5UsartBaseState lpuart;
@@ -2113,6 +2154,7 @@ index 9c3d662..7d6f151 100644
 +    STM32F2XXSPIState spi1;
 +    Stm32L4AdcState adc;
 +    Stm32L4W1State w1;
++    uint32_t w1_gpio_pin;
 +    Stm32L4HcSr04State hcsr04;
  
      MemoryRegion sram1;
