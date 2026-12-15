@@ -342,45 +342,6 @@ index 0000000..d89ee1d
 +}
 +
 +type_init(stm32l4_i2c_register_types)
-diff --git a/hw/arm/stm32l4x5_soc.c b/hw/arm/stm32l4x5_soc.c
-index 46b6d5f..67d06d5 100644
---- a/hw/arm/stm32l4x5_soc.c
-+++ b/hw/arm/stm32l4x5_soc.c
-@@ -29,6 +29,7 @@
- #include "system/system.h"
- #include "hw/core/or-irq.h"
- #include "hw/arm/stm32l4x5_soc.h"
-+#include "monitor/qdev.h"
- #include "hw/char/stm32l4x5_usart.h"
- #include "hw/gpio/stm32l4x5_gpio.h"
- #include "hw/core/qdev-clock.h"
-@@ -201,6 +202,7 @@ static void stm32l4x5_soc_initfn(Object *obj)
-     object_initialize_child(obj, "adc1", &s->adc, TYPE_STM32L4_ADC);
-     object_initialize_child(obj, "w1", &s->w1, TYPE_STM32L4_W1);
-     object_initialize_child(obj, "hcsr04", &s->hcsr04, TYPE_STM32L4_HCSR04);
-+    object_initialize_child(obj, "i2c1", &s->i2c1, TYPE_STM32L4_I2C);
- }
- 
- static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
-@@ -442,7 +444,17 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
-     create_unimplemented_device("SPI2",      0x40003800, 0x400);
-     create_unimplemented_device("SPI3",      0x40003C00, 0x400);
-     /* RESERVED:    0x40004000, 0x400 */
--    create_unimplemented_device("I2C1",      0x40005400, 0x400);
-+    dev = DEVICE(&s->i2c1);
-+    busdev = SYS_BUS_DEVICE(dev);
-+    if (!sysbus_realize(busdev, errp)) {
-+        return;
-+    }
-+    sysbus_mmio_map(busdev, 0, 0x40005400);
-+    sysbus_connect_irq(busdev, 0, qdev_get_gpio_in(DEVICE(&s->armv7m), 31));
-+    sysbus_connect_irq(busdev, 1, qdev_get_gpio_in(DEVICE(&s->armv7m), 32));
-+    I2CSlave *pcf8575 = i2c_slave_new("pcf8575", 0x27);
-+    qdev_set_id(DEVICE(pcf8575), g_strdup("pcf8575"), &error_fatal);
-+    i2c_slave_realize_and_unref(pcf8575, s->i2c1.bus, &error_fatal);
-     create_unimplemented_device("I2C2",      0x40005800, 0x400);
-     create_unimplemented_device("I2C3",      0x40005C00, 0x400);
-     /* bxCAN controller (Zephyr's STM32 bxCAN driver). */
 diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
 index 6a67ee9..746a6eb 100644
 --- a/hw/gpio/meson.build
@@ -598,23 +559,3 @@ index 0000000..ccbd247
 +};
 +
 +#endif
-diff --git a/include/hw/arm/stm32l4x5_soc.h b/include/hw/arm/stm32l4x5_soc.h
-index 7d6f151..0331de9 100644
---- a/include/hw/arm/stm32l4x5_soc.h
-+++ b/include/hw/arm/stm32l4x5_soc.h
-@@ -30,6 +30,7 @@
- #include "hw/arm/stm32l4_adc.h"
- #include "hw/arm/stm32l4_w1.h"
- #include "hw/arm/stm32l4_hcsr04.h"
-+#include "hw/arm/stm32l4_i2c.h"
- #include "hw/core/or-irq.h"
- #include "hw/misc/stm32l4x5_syscfg.h"
- #include "hw/misc/stm32l4x5_exti.h"
-@@ -69,6 +70,7 @@ struct Stm32l4x5SocState {
-     Stm32L4AdcState adc;
-     Stm32L4W1State w1;
-     Stm32L4HcSr04State hcsr04;
-+    Stm32l4I2CState i2c1;
- 
-     MemoryRegion sram1;
-     MemoryRegion sram2;

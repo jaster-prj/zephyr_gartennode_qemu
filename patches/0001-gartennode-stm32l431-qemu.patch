@@ -1198,11 +1198,12 @@ index 39b8cdf..46b6d5f 100644
      /* RESERVED:    0x50040400, 0x20400 */
      create_unimplemented_device("RNG",       0x50060800, 0x400);
  
-@@ -435,12 +533,23 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
+@@ -435,12 +533,24 @@ static void stm32l4x5_soc_realize(DeviceState *dev_soc, Error **errp)
      create_unimplemented_device("QUADSPI",   0xA0001000, 0x400);
  }
  
 +static const Property stm32l4x5_soc_properties[] = {
++    DEFINE_PROP_UINT32("w1-gpio-pin", Stm32l4x5SocState, w1_gpio_pin, 5),
 +    DEFINE_PROP_LINK("canbus", Stm32l4x5SocState, canbus, TYPE_CAN_BUS,
 +                     CanBusState *),
 +    DEFINE_PROP_UINT32("flash-boot-offset", Stm32l4x5SocState,
