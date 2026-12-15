@@ -539,7 +539,7 @@ new file mode 100644
 index 0000000..e4d8b92
 --- /dev/null
 +++ b/hw/arm/stm32l4_w1.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,411 @@
 +/*
 + * GPIO 1-Wire bus with DS18B20 ROM/search and scratchpad support.
 + *
@@ -813,9 +813,12 @@ index 0000000..e4d8b92
 +        s->read_slot = (s->phase == W1_SEARCH && s->search_phase < 2) ||
 +                       s->phase == W1_ROM_DATA ||
 +                       s->phase == W1_SCRATCHPAD;
-+        if (s->read_slot && !w1_output_bit(s)) {
-+            w1_set_line(s, false);
-+            timer_mod_ns(s->release_timer, now + 45000);
++        if (s->read_slot) {
++            w1_set_line(s, true);
++            if (!w1_output_bit(s)) {
++                w1_set_line(s, false);
++                timer_mod_ns(s->release_timer, now + 45000);
++            }
 +        }
 +        return;
 +    }
@@ -1014,10 +1017,11 @@ index 39b8cdf..46b6d5f 100644
  #define NUM_EXTI_IRQ 40
  /* Match exti line connections with their CPU IRQ number */
  /* See Vector Table (Reference Manual p.396) */
-@@ -161,6 +196,11 @@ static void stm32l4x5_soc_initfn(Object *obj)
+@@ -161,6 +196,12 @@ static void stm32l4x5_soc_initfn(Object *obj)
      }
      object_initialize_child(obj, "lpuart1", &s->lpuart,
                              TYPE_STM32L4X5_LPUART);
++    stm32_bxcan_register_types();
 +    object_initialize_child(obj, "can1", &s->can1, TYPE_STM32_BXCAN);
 +    object_initialize_child(obj, "spi1", &s->spi1, TYPE_STM32F2XX_SPI);
 +    object_initialize_child(obj, "adc1", &s->adc, TYPE_STM32L4_ADC);
@@ -1077,10 +1081,10 @@ index 39b8cdf..46b6d5f 100644
          sysbus_mmio_map(busdev, 0, stm32l4x5_gpio_cfg[i].addr);
      }
  
-+    qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "drive", 6,
++    qdev_connect_gpio_out_named(DEVICE(&s->gpio[0]), "drive", 5,
 +        qdev_get_gpio_in_named(DEVICE(&s->w1), "master-drive", 0));
 +    qdev_connect_gpio_out_named(DEVICE(&s->w1), "pull-down", 0,
-+        qdev_get_gpio_in_named(DEVICE(&s->gpio[0]), "onewire-drive", 6));
++        qdev_get_gpio_in_named(DEVICE(&s->gpio[0]), "onewire-drive", 5));
 +    if (!sysbus_realize(SYS_BUS_DEVICE(&s->w1), errp)) {
 +        return;
 +    }
@@ -1385,7 +1389,7 @@ new file mode 100644
 index 0000000..804b932
 --- /dev/null
 +++ b/hw/net/can/stm32_bxcan.c
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,439 @@
 +/*
 + * Minimal STM32 bxCAN controller model for STM32L4xx.
 + *
@@ -1498,7 +1502,7 @@ index 0000000..804b932
 +    }
 +    s->regs[base] = bxcan_frame_rir(frame);
 +    s->regs[base + 1] = (frame->can_dlc & 0xf) |
-+                        ((s->rx_filter_bank[fifo][s->rx_head[fifo]] & 0xff) << 8);
++                        ((s->rx_filter_index[fifo][s->rx_head[fifo]] & 0xff) << 8);
 +    s->regs[base + 2] = rdlr;
 +    s->regs[base + 3] = rdhr;
 +}
@@ -1510,12 +1514,19 @@ index 0000000..804b932
 +
 +/* Match the bxCAN 32-bit identifier/mask filter layout used by Zephyr. */
 +static bool bxcan_filter_match(Stm32BxCanState *s,
-+                               const qemu_can_frame *frame, int *bank_out)
++                               const qemu_can_frame *frame, int *bank_out,
++                               int *filter_index_out)
 +{
-+    uint32_t active = s->regs[REG_FA1R / 4];
++    uint32_t active = s->regs[REG_FA1R / 4] |
++                      s->regs[(REG_FA1R - 4) / 4];
 +    uint32_t scale = s->regs[REG_FS1R / 4];
 +    uint32_t list = s->regs[REG_FM1R / 4];
 +    uint32_t id = bxcan_filter_id(frame);
++    int ext_filter_count = 0;
++
++    while (ext_filter_count < 14 && (scale & BIT(ext_filter_count))) {
++        ext_filter_count++;
++    }
 +
 +    for (int bank = 0; bank < 14; bank++) {
 +        uint32_t base;
@@ -1531,12 +1542,19 @@ index 0000000..804b932
 +
 +        if (scale & BIT(bank)) {
 +            if (list & BIT(bank)) {
-+                if (id == fr1 || id == fr2) {
++                if (id == fr1) {
 +                    *bank_out = bank;
++                    *filter_index_out = bank * 2;
++                    return true;
++                }
++                if (id == fr2) {
++                    *bank_out = bank;
++                    *filter_index_out = bank * 2 + 1;
 +                    return true;
 +                }
 +            } else if ((id & fr2) == (fr1 & fr2)) {
 +                *bank_out = bank;
++                *filter_index_out = bank;
 +                return true;
 +            }
 +        } else {
@@ -1550,6 +1568,8 @@ index 0000000..804b932
 +                for (int slot = 0; slot < 4; slot++) {
 +                    if (candidate == slots[slot]) {
 +                        *bank_out = bank;
++                        *filter_index_out = ext_filter_count +
++                            2 * (bank - ext_filter_count) + slot;
 +                        return true;
 +                    }
 +                }
@@ -1560,8 +1580,10 @@ index 0000000..804b932
 +                    uint16_t fid = reg & 0xffff;
 +                    uint16_t mask = reg >> 16;
 +
-+                    if ((candidate & mask) == (fid & mask)) {
++                    if ((reg != 0) && ((candidate & mask) == (fid & mask))) {
 +                        *bank_out = bank;
++                        *filter_index_out = ext_filter_count +
++                            2 * (bank - ext_filter_count) + filter;
 +                        return true;
 +                    }
 +                }
@@ -1585,13 +1607,14 @@ index 0000000..804b932
 +
 +    for (size_t i = 0; i < count; i++) {
 +        int bank;
++        int filter_index;
 +        int fifo;
 +        int tail;
 +        uint32_t *rf;
 +
 +        if ((frames[i].flags & QEMU_CAN_FRMF_TYPE_FD) ||
 +            frames[i].can_dlc > 8 ||
-+            !bxcan_filter_match(s, &frames[i], &bank)) {
++            !bxcan_filter_match(s, &frames[i], &bank, &filter_index)) {
 +            continue;
 +        }
 +        fifo = !!(s->regs[REG_FFA1R / 4] & BIT(bank));
@@ -1601,7 +1624,7 @@ index 0000000..804b932
 +        }
 +        tail = (s->rx_head[fifo] + s->rx_count[fifo]) % 3;
 +        s->rx_fifo[fifo][tail] = frames[i];
-+        s->rx_filter_bank[fifo][tail] = bank;
++        s->rx_filter_index[fifo][tail] = filter_index;
 +        s->rx_count[fifo]++;
 +        rf = &s->regs[(fifo ? REG_RF1R : REG_RF0R) / 4];
 +        *rf = (*rf & ~RF_FMP_MASK) | s->rx_count[fifo];
@@ -1802,18 +1825,17 @@ index 0000000..804b932
 +    .class_init = bxcan_class_init,
 +};
 +
-+static void bxcan_register_types(void)
++void stm32_bxcan_register_types(void)
 +{
 +    type_register_static(&bxcan_info);
 +}
 +
-+type_init(bxcan_register_types)
 diff --git a/hw/net/can/stm32_bxcan.h b/hw/net/can/stm32_bxcan.h
 new file mode 100644
 index 0000000..662529e
 --- /dev/null
 +++ b/hw/net/can/stm32_bxcan.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,26 @@
 +#ifndef HW_NET_CAN_STM32_BXCAN_H
 +#define HW_NET_CAN_STM32_BXCAN_H
 +
@@ -1822,6 +1844,7 @@ index 0000000..662529e
 +
 +#define TYPE_STM32_BXCAN "stm32-bxcan"
 +OBJECT_DECLARE_SIMPLE_TYPE(Stm32BxCanState, STM32_BXCAN)
++void stm32_bxcan_register_types(void);
 +
 +struct Stm32BxCanState {
 +    SysBusDevice parent_obj;
@@ -1833,7 +1856,7 @@ index 0000000..662529e
 +
 +    uint32_t regs[0x400 / sizeof(uint32_t)];
 +    qemu_can_frame rx_fifo[2][3];
-+    uint8_t rx_filter_bank[2][3];
++    uint8_t rx_filter_index[2][3];
 +    uint8_t rx_head[2];
 +    uint8_t rx_count[2];
 +};
